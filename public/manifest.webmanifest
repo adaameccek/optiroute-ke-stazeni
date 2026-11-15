@@ -1,0 +1,16 @@
+{
+  "name": "OptiRoute — porovnávač tras A → B",
+  "short_name": "OptiRoute",
+  "description": "Multimodální porovnávač tras: čas, cena, čekání, přestupy, emise i komfort na jedné mapě. Výpočty běží lokálně, funguje offline.",
+  "lang": "cs",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0b1018",
+  "theme_color": "#131a26",
+  "icons": [
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+  ]
+}

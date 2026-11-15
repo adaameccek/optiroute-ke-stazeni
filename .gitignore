@@ -1,0 +1,23 @@
+node_modules/
+dist/
+.env
+.env.local
+.env.*.local
+*.log
+.DS_Store
+
+.vercel
+.wrangler
+
+# Lokální staging pro terénní sběr landmarků (viz docs/DATA-SBER-PERON.md)
+docs/landmarks-inbox.json
+
+# Docasne skripty (analyticke behy, nepatri do repa)
+_tmp_*
+
+# Dočasné testy agentů
+tests/_*.test.ts
+tests/zz-*.test.ts
+
+# graphify knowledge graph (lokální mapa pro Claude)
+graphify-out/
