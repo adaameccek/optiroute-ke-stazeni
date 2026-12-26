@@ -1,0 +1,22 @@
+{
+ "format": 2,
+ "builder": "87c297a6",
+ "version": "16bb90d098c7",
+ "built": "2026-12-26T11:49:46+01:00",
+ "feedModified": "test",
+ "feedStart": "2026-03-01",
+ "feedEnd": "2026-04-10",
+ "firstDay": "2026-03-26",
+ "lastDay": "2026-04-10",
+ "timetable": "tt-16bb90d098c7.json",
+ "timetableBytes": 536,
+ "metro": "metro-16bb90d098c7.json",
+ "shapes": "shapes-16bb90d098c7",
+ "stats": {
+  "stops": 7,
+  "routes": 4,
+  "patterns": 4,
+  "tripsToday": 212,
+  "metroStations": 0
+ }
+}

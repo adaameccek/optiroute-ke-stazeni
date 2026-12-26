@@ -6,9 +6,17 @@
  * Sloupy v OSM nejsou (ověřeno) - proto ve schématu nejsou; doplní je až
  * případný ruční sběr (viz docs/DATA-SBER-PERON.md).
  */
-import type { StationSchemaTrack } from '../core/boarding';
 import { esc } from './dom';
 import { BOARDING_COLOR } from './boardingColors';
+
+/** Schéma nástupiště z OpenStreetMap (pozice vozů, výstupů, eskalátorů, výtahů, košů). */
+export interface StationSchemaTrack {
+  platformId: string;
+  platformCode: string;
+  lengthM: number;
+  cars: Array<{ car: number; t: number }>;
+  marks: Array<{ kind: string; label: string; t: number }>;
+}
 
 const MARK = {
   // Výstup červený (jako na mapě) - dřív zelený, což protiřečilo mapě, kde je

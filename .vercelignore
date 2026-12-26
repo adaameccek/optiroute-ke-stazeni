@@ -2,7 +2,11 @@ node_modules
 .git
 .wrangler
 dist
-docs
 
 # graphify knowledge graph (lokální mapa pro Claude)
 graphify-out/
+
+# Na Vercel nepatří: stavba dat a testy
+data-pipeline
+tests
+.data

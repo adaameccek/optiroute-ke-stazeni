@@ -21,3 +21,8 @@ tests/zz-*.test.ts
 
 # graphify knowledge graph (lokální mapa pro Claude)
 graphify-out/
+
+.data/
+
+# Sestavený jízdní řád (npm run build:data)
+public/data/

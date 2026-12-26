@@ -1,13 +1,50 @@
-# OptiRoute
+# OptiRoute: spojení po Praze
 
-Plánovač tras po Praze, který v jedné mapě porovná MHD, kolo, auto i chůzi podle času, ceny a emisí.
+Jak se co nejrychleji a s co nejmenším čekáním dostat z A do B po Praze a okolí, pěšky
+a MHD, podle skutečného jízdního řádu PID.
 
-**Vyzkoušet na webu:** https://optiroute.adamhorak.cz
+- kdy vyrazit (teď, v daný čas, nebo abych byl do kdy v cíli),
+- proužek cesty u každého spojení, všechny na společné časové ose,
+- do kterého vozu metra nastoupit a kudy ven,
+- kam od cíle zpátky nejlíp dojít na zastávku,
+- pro srovnání, za jak dlouho by to bylo pěšky, na kole nebo autem,
+- živě zpoždění, zrušené spoje, varování na přestup, mimořádnosti a výluky PID a poloha vozu.
 
-## Kód
+Všechny druhy PID: metro, tramvaje, autobusy, trolejbusy, vlaky, přívozy a lanovka.
+Hledá se přímo v prohlížeči (RAPTOR ve web workeru), žádný vlastní server na hledání není.
 
-Zdrojový kód je tu k nahlédnutí a ke stažení. Úpravy dělá jen autor, navržené změny (pull requesty) se nepřijímají.
+## Spuštění
 
-## Práva
+Potřebuje Node.js 20+ a Python 3.10+ (jen standardní knihovna).
 
-© 2026 Adam Horák. Všechna práva vyhrazena. Kód není pod otevřenou licencí: můžeš si ho prohlédnout a stáhnout appku pro sebe, ale bez svolení ho nekopíruj, neupravuj ani nešiř dál.
+```bash
+npm install
+npm run build:data
+npm run dev
+```
+
+`build:data` stáhne oficiální jízdní řád PID (asi 48 MB) a sestaví z něj data na 14 dní do
+`public/data`. Jízdní řád se mění denně, takže ho pro ostrý provoz spouštějte pravidelně
+(cron, plánovač úloh) a výstup nasaďte s webem nebo ho servírujte na adrese `/data/`.
+
+`npm run build` udělá hotový web do `dist/`, `npm test` pustí testy.
+
+## Živá data
+
+Funkce ve složce `api/` běží na Vercelu (Edge). V místním vývoji se nespouštějí, appka pak
+ukazuje jen jízdní řád.
+
+- `api/golemio.js`: zpoždění, zrušené spoje a polohy vozů. Potřebuje vlastní bezplatný klíč
+  z [api.golemio.cz](https://api.golemio.cz) v proměnné prostředí `GOLEMIO_API_KEY`.
+- `api/provoz.js`: mimořádnosti a výluky z veřejných RSS kanálů pid.cz, bez klíče.
+
+## Co neumí
+
+- Živá data nalezené spojení popisují a varují; samotné hledání počítá podle jízdního řádu.
+- Mimořádnosti vede PID po linkách, takže nejde poznat, jestli se týkají použitého úseku.
+- Jen PID, tedy Praha a Střední Čechy. Doba autem je bez dopravní situace.
+
+## Zdroje dat
+
+PID (CC BY 4.0), Golemio, pid.cz, OpenStreetMap (ODbL), trasy OSRM, adresy Photon,
+ikony Lucide (ISC), písmo Schibsted Grotesk (OFL).

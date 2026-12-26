@@ -1,8 +1,8 @@
 {
   "name": "optiroute",
   "private": true,
-  "version": "1.0.0",
-  "description": "Multimodální komparátor tras z bodu A do bodu B",
+  "version": "2.0.0",
+  "description": "Spojení po Praze a okolí nad skutečným jízdním řádem PID",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,16 +11,13 @@
     "deploy": "vercel deploy --prod --yes",
     "test": "vitest run",
     "test:watch": "vitest",
-    "build:exits": "node scripts/build-metro-exits.mjs",
-    "build:osm": "node scripts/build-station-osm.mjs",
-    "build:shapes": "node scripts/build-network-shapes.mjs",
+    "build:data": "python data-pipeline/build.py --out public/data --cache .data/cache --water src/data/water.json",
     "build:water": "node scripts/build-water.mjs",
-    "refresh:data": "node scripts/refresh-data.mjs",
     "landmarks:validate": "node scripts/landmarks.mjs validate",
     "landmarks:add": "node scripts/landmarks.mjs add"
   },
   "dependencies": {
-    "fflate": "^0.8.3",
+    "@fontsource-variable/schibsted-grotesk": "^6.0.0",
     "leaflet": "^1.9.4"
   },
   "devDependencies": {

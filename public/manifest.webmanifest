@@ -1,16 +1,16 @@
 {
-  "name": "OptiRoute — porovnávač tras A → B",
+  "name": "OptiRoute, spojení po Praze",
   "short_name": "OptiRoute",
-  "description": "Multimodální porovnávač tras: čas, cena, čekání, přestupy, emise i komfort na jedné mapě. Výpočty běží lokálně, funguje offline.",
+  "description": "Spojení po Praze a okolí podle skutečného jízdního řádu PID.",
   "lang": "cs",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#0b1018",
-  "theme_color": "#131a26",
+  "background_color": "#0b0c0e",
+  "theme_color": "#0b0c0e",
   "icons": [
-    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" },
-    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "maskable" }
+    { "src": "favicon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
   ]
 }

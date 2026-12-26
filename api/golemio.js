@@ -23,19 +23,32 @@ export default async function handler(request) {
 
   // Whitelist parametrů + PEVNÝ endpoint = žádná uživatelská URL (proti SSRF).
   const inParams = new URL(request.url).searchParams;
+
+  // Poloha jednoho vozu: /api/golemio?trip=<gtfsTripId>
+  const trip = inParams.get('trip');
+  if (trip !== null) {
+    if (!/^[0-9A-Za-z_-]{3,48}$/.test(trip)) return EMPTY();
+    return forward(`https://api.golemio.cz/v2/vehiclepositions/${trip}`, key, 8);
+  }
+
   const clampInt = (v, def, min, max) => {
     const n = parseInt(v ?? '', 10);
     return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : def;
   };
   const out = new URLSearchParams();
-  out.set('limit', String(clampInt(inParams.get('limit'), 6, 1, 20)));
+  out.set('limit', String(clampInt(inParams.get('limit'), 6, 1, 80)));
   out.set('minutesAfter', String(clampInt(inParams.get('minutesAfter'), 180, 1, 360)));
   out.set('order', inParams.get('order') === 'real' ? 'real' : 'timetable');
   const ids = inParams.getAll('ids[]').slice(0, 4);
   if (ids.length === 0) return EMPTY();
   for (const id of ids) out.append('ids[]', id);
 
-  const target = `https://api.golemio.cz/v2/pid/departureboards?${out.toString()}`;
+  // Krátká CDN cache: chrání kvótu při opakovaném dotazu na tutéž zastávku,
+  // ale odjezdy zůstanou dost čerstvé (zpoždění se nemění po sekundách).
+  return forward(`https://api.golemio.cz/v2/pid/departureboards?${out.toString()}`, key, 15);
+}
+
+async function forward(target, key, maxAge) {
   try {
     const res = await fetch(target, { headers: { 'X-Access-Token': key, Accept: 'application/json' } });
     if (!res.ok) return EMPTY();
@@ -43,9 +56,7 @@ export default async function handler(request) {
       status: 200,
       headers: {
         'content-type': 'application/json',
-        // Krátká CDN cache: chrání kvótu při opakovaném dotazu na tutéž zastávku,
-        // ale odjezdy zůstanou dost čerstvé (zpoždění se nemění po sekundách).
-        'cache-control': 'public, s-maxage=15, stale-while-revalidate=30',
+        'cache-control': `public, s-maxage=${maxAge}, stale-while-revalidate=${maxAge * 2}`,
       },
     });
   } catch {
