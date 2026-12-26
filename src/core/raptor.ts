@@ -10,6 +10,7 @@
  *  - `latestDepartures`: z každé zastávky nejpozdější odjezd, se kterým se ještě
  *    stihne být v cíli v daný čas (režim „příjezd do“ a „kam dojít na zastávku“).
  */
+import type { Overlay } from './livetrips';
 import {
   FLAG_NO_ALIGHT,
   FLAG_NO_BOARD,
@@ -39,6 +40,8 @@ export interface RideLeg {
   toStop: number;
   dep: number;
   arr: number;
+  /** O kolik je spoj posunutý podle živých dat (s); chybí, když o něm nic nevím. */
+  delay?: number;
 }
 
 export interface WalkLeg {
@@ -70,6 +73,8 @@ export interface SearchOptions {
   wheelchair: boolean;
   /** Provozní dny, ve kterých se hledá. */
   days: number[];
+  /** Živá zpoždění a zrušené spoje; časy spojů se o ně posunou. */
+  live?: Overlay;
 }
 
 interface Label {
@@ -113,18 +118,32 @@ interface Context {
   o: SearchOptions;
   dayBase: number[];
   trips: Int32Array[][];
+  /** Odjezdy z výchozí po dnech a vzorech, už se zpožděním. */
+  starts: Int32Array[][];
   /** 1 = vzor je povolený a v hledaných dnech aspoň jednou jede. */
   usable: Uint8Array;
 }
 
 function contextOf(tt: Timetable, o: SearchOptions): Context {
-  const trips = o.days.map((day) => activeOn(tt, day));
+  const trips = o.days.map((day) => activeOn(tt, day).slice());
+  const starts = o.days.map(() => tt.patterns.map((p) => p.starts));
+  // Vzory se živými daty dostanou vlastní časy a znovu seřazené spoje.
+  o.days.forEach((day, slot) => {
+    for (const [pi, delays] of o.live?.get(day) ?? []) {
+      const list = Array.from(trips[slot][pi]).filter((t) => delays.get(t) !== null);
+      const shifted = tt.patterns[pi].starts.slice();
+      for (const t of list) shifted[t] += delays.get(t) ?? 0;
+      list.sort((a, b) => shifted[a] - shifted[b]);
+      trips[slot][pi] = Int32Array.from(list);
+      starts[slot][pi] = shifted;
+    }
+  });
   const usable = new Uint8Array(tt.patterns.length);
   for (let pi = 0; pi < tt.patterns.length; pi++) {
     if (o.banned.has(tt.routes[tt.patterns[pi].route].vehicle)) continue;
     if (trips.some((t) => t[pi].length > 0)) usable[pi] = 1;
   }
-  return { tt, o, dayBase: o.days.map((d) => tt.dayBase[d]), trips, usable };
+  return { tt, o, dayBase: o.days.map((d) => tt.dayBase[d]), trips, starts, usable };
 }
 
 function stopOk(c: Context, stop: number): boolean {
@@ -137,13 +156,14 @@ const found = { trip: -1, slot: -1, time: 0 };
 /** Nejbližší jedoucí spoj s odjezdem z pozice `pos` nejdřív v `ready` a před `before`. */
 function earliestTrip(c: Context, p: Pattern, pi: number, pos: number, ready: number, before: number): boolean {
   const at = 2 * pos + 1;
-  const { starts, profiles, profileOf } = p;
+  const { profiles, profileOf } = p;
   let best = before;
   let ok = false;
   for (let slot = 0; slot < c.trips.length; slot++) {
     const list = c.trips[slot][pi];
     const n = list.length;
     if (!n) continue;
+    const starts = c.starts[slot][pi];
     // Celý den je pryč, nebo začíná až po tom, co už mám.
     const rel = ready - c.dayBase[slot];
     const last = list[n - 1];
@@ -177,13 +197,14 @@ function earliestTrip(c: Context, p: Pattern, pi: number, pos: number, ready: nu
 /** Poslední jedoucí spoj s příjezdem na pozici `pos` nejpozději v `deadline` a po `after`. */
 function latestTrip(c: Context, p: Pattern, pi: number, pos: number, deadline: number, after: number): boolean {
   const at = 2 * pos;
-  const { starts, profiles, profileOf } = p;
+  const { profiles, profileOf } = p;
   let best = after;
   let ok = false;
   for (let slot = 0; slot < c.trips.length; slot++) {
     const list = c.trips[slot][pi];
     const n = list.length;
     if (!n) continue;
+    const starts = c.starts[slot][pi];
     const rel = deadline - c.dayBase[slot];
     const first = list[0];
     if (starts[first] + profiles[profileOf[first]][at] > rel) continue;
@@ -228,18 +249,19 @@ function departureEvents(c: Context, access: Access[], from: number, to: number)
       const at = 2 * pos + 1;
       for (let slot = 0; slot < c.trips.length; slot++) {
         const list = c.trips[slot][pi];
+        const starts = c.starts[slot][pi];
         const rel = from + a.sec - c.dayBase[slot];
         let lo = 0;
         let hi = list.length;
         while (lo < hi) {
           const mid = (lo + hi) >> 1;
           const t = list[mid];
-          if (p.starts[t] + p.profiles[p.profileOf[t]][at] < rel) lo = mid + 1;
+          if (starts[t] + p.profiles[p.profileOf[t]][at] < rel) lo = mid + 1;
           else hi = mid;
         }
         for (let i = lo; i < list.length; i++) {
           const t = list[i];
-          const leave = c.dayBase[slot] + p.starts[t] + p.profiles[p.profileOf[t]][at] - a.sec;
+          const leave = c.dayBase[slot] + starts[t] + p.profiles[p.profileOf[t]][at] - a.sec;
           if (leave > to) break;
           const key = Math.max(from, leave - (leave % BUCKET_SEC));
           let list2 = events.get(key);
@@ -380,6 +402,7 @@ class RangeState {
               kind: 'ride', pattern: pi, trip, day: c.o.days[slot], fromPos: boardPos, toPos: pos,
               fromStop: stops[boardPos], toStop: stop,
               dep: base + profile[2 * boardPos + 1], arr,
+              delay: c.o.live?.get(c.o.days[slot])?.get(pi)?.get(trip) ?? undefined,
             },
           });
         }
@@ -396,7 +419,7 @@ class RangeState {
       if (ready <= current && ready < limit && earliestTrip(c, p, pi, pos, ready, current)) {
         trip = found.trip;
         slot = found.slot;
-        base = c.dayBase[slot] + p.starts[trip];
+        base = c.dayBase[slot] + c.starts[slot][pi][trip];
         profile = p.profiles[p.profileOf[trip]];
         boardPos = pos;
         boardLabel = at;
@@ -548,7 +571,7 @@ export function latestDepartures(
           const current = trip < 0 ? -Infinity : base + profile[2 * pos];
           if (deadline >= current && latestTrip(c, p, pi, pos, deadline, current)) {
             trip = found.trip;
-            base = c.dayBase[found.slot] + p.starts[trip];
+            base = c.dayBase[found.slot] + c.starts[found.slot][pi][trip];
             profile = p.profiles[p.profileOf[trip]];
           }
         }

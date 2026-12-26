@@ -1,33 +1,24 @@
 /**
- * Živá data PID přes `/api/golemio` (klíč drží server): zpoždění, zrušené spoje
- * a poloha vozu. Když služba mlčí, spojení se ukážou jen podle jízdního řádu.
+ * Živá data PID přes `/api/golemio` (klíč drží server): polohy všech vozů se
+ * zpožděním a odjezdové tabule (ty navíc hlásí zrušené spoje). Když služba
+ * mlčí, spojení se ukážou jen podle jízdního řádu.
  */
+import { appliedDelay, type BoardRow, type LiveTrip, type VehicleRow } from '../core/livetrips';
 import type { JourneyView, RideView } from '../core/view';
 import type { LatLng } from '../core/types';
-
-export interface LiveDeparture {
-  stopId: string;
-  line: string;
-  /** Odjezd podle jízdního řádu (epoch s). */
-  scheduled: number;
-  /** Null, když vůz polohu neposílá. */
-  delaySec: number | null;
-  canceled: boolean;
-  tripId?: string;
-}
 
 interface BoardResponse {
   departures?: Array<{
     stop?: { id?: string };
     route?: { short_name?: string };
-    trip?: { id?: string; is_canceled?: boolean };
+    trip?: { is_canceled?: boolean };
     departure_timestamp?: { scheduled?: string; predicted?: string };
     delay?: { seconds?: number; is_available?: boolean };
   }>;
 }
 
-export function parseDepartures(data: BoardResponse): LiveDeparture[] {
-  const out: LiveDeparture[] = [];
+export function parseDepartures(data: BoardResponse): BoardRow[] {
+  const out: BoardRow[] = [];
   for (const d of data.departures ?? []) {
     const scheduled = Date.parse(d.departure_timestamp?.scheduled ?? '') / 1000;
     if (!Number.isFinite(scheduled) || !d.stop?.id || !d.route?.short_name) continue;
@@ -39,27 +30,31 @@ export function parseDepartures(data: BoardResponse): LiveDeparture[] {
       scheduled,
       delaySec: !known ? null : Number.isFinite(predicted) ? Math.round(predicted - scheduled) : (d.delay!.seconds ?? 0),
       canceled: !!d.trip?.is_canceled,
-      tripId: d.trip?.id,
     });
   }
   return out;
 }
 
-/** Živý záznam o konkrétní jízdě v místě nástupu, nebo null. */
-export function liveOf(live: LiveDeparture[], ride: RideView): LiveDeparture | null {
-  const stopId = ride.stops[0].id;
-  return live.find((d) => d.stopId === stopId && d.line === ride.line && Math.abs(d.scheduled - ride.dep) <= 90) ?? null;
+export type Live = ReadonlyMap<string, LiveTrip>;
+
+/** Stav jízdy: čerstvá data, jinak to, s čím se počítalo při hledání. */
+export function statusOf(live: Live, ride: RideView): { canceled: boolean; delaySec: number | null } {
+  const now = live.get(ride.trip);
+  return { canceled: !!now?.canceled, delaySec: now?.delay ?? ride.delay ?? null };
 }
 
-export function delayOf(live: LiveDeparture[], ride: RideView): number | null {
-  return liveOf(live, ride)?.delaySec ?? null;
+/** Očekávaný odjezd a příjezd jízdy podle nejčerstvějších dat. */
+export function expected(live: Live, ride: RideView): { dep: number; arr: number } {
+  const delay = live.get(ride.trip)?.delay;
+  const shift = delay === null || delay === undefined ? 0 : appliedDelay(delay) - (ride.delay ?? 0);
+  return { dep: ride.dep + shift, arr: ride.arr + shift };
 }
 
 /**
  * Indexy úseků (jízd), na které se kvůli zpoždění předchozí jízdy nejspíš
  * nestihne přestoupit. Hlásí se jen při skutečném zpoždění aspoň minutu.
  */
-export function riskyTransfers(journey: JourneyView, live: LiveDeparture[]): Set<number> {
+export function riskyTransfers(journey: JourneyView, live: Live): Set<number> {
   const out = new Set<number>();
   let previous: RideView | null = null;
   let walk = 0;
@@ -68,10 +63,8 @@ export function riskyTransfers(journey: JourneyView, live: LiveDeparture[]): Set
       walk += leg.arr - leg.dep;
       return;
     }
-    if (previous) {
-      const late = delayOf(live, previous) ?? 0;
-      const departs = leg.dep + (delayOf(live, leg) ?? 0);
-      if (late >= 60 && previous.arr + late + walk > departs) out.add(i);
+    if (previous && (statusOf(live, previous).delaySec ?? 0) >= 60) {
+      if (expected(live, previous).arr + walk > expected(live, leg).dep) out.add(i);
     }
     previous = leg;
     walk = 0;
@@ -79,12 +72,16 @@ export function riskyTransfers(journey: JourneyView, live: LiveDeparture[]): Set
   return out;
 }
 
-/** Nové záznamy přepíšou staré; o jízdách, které už z tabule zmizely, zůstane poslední stav. */
-export function mergeLive(old: LiveDeparture[], fresh: LiveDeparture[], now: number): LiveDeparture[] {
-  const key = (d: LiveDeparture): string => `${d.stopId}|${d.line}|${d.scheduled}`;
-  const merged = new Map(old.filter((d) => d.scheduled > now - 3 * 3600).map((d) => [key(d), d]));
-  for (const d of fresh) merged.set(key(d), d);
-  return [...merged.values()];
+/** Změnilo se od hledání něco tak, že stojí za to hledat znovu? */
+export function outdated(journeys: JourneyView[], live: Live, limitSec: number): boolean {
+  return journeys.some((j) =>
+    j.legs.some((leg) => {
+      if (leg.kind !== 'ride') return false;
+      const now = live.get(leg.trip);
+      if (!now) return false;
+      return now.canceled || Math.abs(expected(live, leg).dep - leg.dep) >= limitSec;
+    }),
+  );
 }
 
 /** Nástupní zastávky nadcházejících jízd, nejdřív ty nejbližší. */
@@ -96,7 +93,7 @@ export function boardingStops(journeys: JourneyView[], now: number, limit = 8): 
   return [...new Set(rides.map((r) => r.stops[0].id))].slice(0, limit);
 }
 
-export async function fetchDelays(stopIds: string[]): Promise<LiveDeparture[]> {
+export async function fetchBoards(stopIds: string[]): Promise<BoardRow[]> {
   const chunks: string[][] = [];
   for (let i = 0; i < stopIds.length; i += 4) chunks.push(stopIds.slice(i, i + 4));
   const results = await Promise.all(
@@ -114,27 +111,34 @@ export async function fetchDelays(stopIds: string[]): Promise<LiveDeparture[]> {
   return results.flat();
 }
 
+/** Všechny vozy v provozu; null = nepodařilo se. */
+export async function fetchVehicles(): Promise<VehicleRow[] | null> {
+  try {
+    const res = await fetch('/api/golemio?vehicles=1', { signal: AbortSignal.timeout(6000) });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { v?: VehicleRow[] };
+    return Array.isArray(data.v) ? data.v : null;
+  } catch {
+    return null;
+  }
+}
+
 export interface VehiclePosition extends LatLng {
   /** Kdy vůz polohu poslal (epoch s). */
   at: number;
 }
 
-export function parseVehicle(data: unknown): VehiclePosition | null {
-  const d = data as {
-    geometry?: { coordinates?: unknown[] };
-    properties?: { last_position?: { origin_timestamp?: string; state_position?: string } };
-  } | null;
-  const [lng, lat] = d?.geometry?.coordinates ?? [];
-  const at = Date.parse(d?.properties?.last_position?.origin_timestamp ?? '') / 1000;
-  if (typeof lat !== 'number' || typeof lng !== 'number' || !Number.isFinite(at)) return null;
-  return { lat, lng, at };
+/** Poloha vozu, který pojede tuhle jízdu, pokud ji hlásí a není stará. */
+export function positionOf(live: Live, ride: RideView, now: number): VehiclePosition | null {
+  const v = live.get(ride.trip);
+  if (v?.lat === undefined || v.lng === undefined || !v.at || now - v.at > 180) return null;
+  return { lat: v.lat, lng: v.lng, at: v.at };
 }
 
-export async function fetchVehicle(tripId: string): Promise<VehiclePosition | null> {
-  try {
-    const res = await fetch(`/api/golemio?${new URLSearchParams({ trip: tripId })}`, { signal: AbortSignal.timeout(6000) });
-    return res.ok ? parseVehicle(await res.json()) : null;
-  } catch {
-    return null;
-  }
+/** Kde vůz je vzhledem k nástupní zastávce: kolik zastávek mu k ní zbývá. */
+export function approachOf(live: Live, ride: RideView): { stop: string; away: number } | null {
+  const last = live.get(ride.trip)?.lastStopId;
+  if (!last) return null;
+  const i = ride.approach.findIndex((s) => s.id === last);
+  return i < 0 ? null : { stop: ride.approach[i].name, away: ride.approach.length - i };
 }

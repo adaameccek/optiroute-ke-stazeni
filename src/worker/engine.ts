@@ -2,14 +2,19 @@
  * Jádro workeru bez `self`, aby šlo pouštět i v testech: drží jízdní řád
  * a odpovídá na dotazy z protokolu.
  */
-import { latestDepartures, type SearchOptions } from '../core/raptor';
+import { buildLive, type BoardRow, type LiveIndex, type VehicleRow } from '../core/livetrips';
+import { latestDepartures, type Access, type SearchOptions } from '../core/raptor';
 import { MAX_RIDES, daysFor, plan } from '../core/search';
+import { backupFrom, stepJourneys, stepsOf, walkMeters } from '../core/steps';
 import { buildStopPlaces } from '../core/stopsearch';
 import { decodeTimetable, type Timetable, type TimetableJson } from '../core/timetable';
 import { toView } from '../core/view';
-import { accessStops } from '../core/walking';
-import { water, type WaterData } from '../core/water';
+import { DETOUR, accessStops } from '../core/walking';
+import { pesiKm, water, type WaterData } from '../core/water';
 import type { DataMeta, NearbyStop, WorkerApi, WorkerType } from './protocol';
+
+/** Starší zpoždění už o dnešku nic neříkají (ms). */
+const LIVE_MAX_AGE_MS = 5 * 60_000;
 
 export type FetchJson = <T>(url: string, fresh: boolean) => Promise<T>;
 
@@ -17,6 +22,10 @@ export class Engine {
   private tt: Timetable | null = null;
   private meta: DataMeta | null = null;
   private readonly water: WaterData | null;
+  private vehicles: VehicleRow[] = [];
+  private boards = new Map<string, BoardRow>();
+  private liveIndex: LiveIndex | null = null;
+  private liveAt = 0;
 
   constructor(
     private readonly fetchJson: FetchJson,
@@ -40,6 +49,7 @@ export class Engine {
     if (!this.tt || this.meta?.version !== meta.version) {
       const json = await this.fetchJson<TimetableJson>(req.base + meta.timetable, false);
       this.tt = decodeTimetable(json);
+      this.liveIndex = null;
     }
     this.meta = meta;
     return { meta, places: buildStopPlaces(this.tt) };
@@ -47,7 +57,7 @@ export class Engine {
 
   async access(req: WorkerApi['access']['req']): Promise<WorkerApi['access']['res']> {
     const tt = this.timetable();
-    return accessStops(tt, req.place, req.settings, this.water).map((a) => {
+    return accessStops(tt, req.place, req.settings, this.water, req.limit).map((a) => {
       const s = tt.stops[a.stop];
       // Skutečnou pěší trasu je potřeba počítat k východu, ne na nástupiště.
       const to = a.entry ?? { lat: s.lat, lng: s.lng, sec: s.depthSec };
@@ -67,20 +77,67 @@ export class Engine {
       banned: req.settings.banned,
       wheelchair: req.settings.wheelchair,
       count: req.count,
+      live: this.overlay(req.live),
     });
     return { journeys: journeys.map((j) => toView(tt, j, req.from, req.to)), outOfRange: false };
+  }
+
+  async live(req: WorkerApi['live']['req']): Promise<WorkerApi['live']['res']> {
+    const tt = this.timetable();
+    if (req.vehicles) this.vehicles = req.vehicles;
+    const oldest = Date.now() / 1000 - 3 * 3600;
+    for (const [key, row] of this.boards) if (row.scheduled < oldest) this.boards.delete(key);
+    for (const row of req.boards) this.boards.set(`${row.stopId}|${row.line}|${row.scheduled}`, row);
+    this.liveIndex = buildLive(tt, this.vehicles, [...this.boards.values()]);
+    this.liveAt = Date.now();
+    return [...this.liveIndex.trips];
+  }
+
+  private overlay(wanted: boolean): SearchOptions['live'] {
+    return wanted && this.liveIndex && Date.now() - this.liveAt < LIVE_MAX_AGE_MS ? this.liveIndex.overlay : undefined;
+  }
+
+  private options(settings: WorkerApi['plan']['req']['settings'], time: number, live: boolean): SearchOptions {
+    return {
+      slackSec: settings.slackSec,
+      maxRides: MAX_RIDES,
+      banned: new Set(settings.banned),
+      wheelchair: !!settings.wheelchair,
+      days: daysFor(this.timetable(), time),
+      live: this.overlay(live),
+    };
+  }
+
+  /** Režim „víc kroků“: dál pěšky a pak teprve spoj. */
+  async steps(req: WorkerApi['steps']['req']): Promise<WorkerApi['steps']['res']> {
+    const tt = this.timetable();
+    const o = this.options(req.settings, req.earliest, req.live);
+    const onFoot = Math.round(pesiKm(req.from, req.to, this.water) * 1000 * DETOUR);
+    if (!o.days.length) return { journeys: [], walkMeters: onFoot };
+    const egress: Access[] = req.nearEgress;
+    const journeys = stepJourneys(
+      tt,
+      { access: req.access, egress: req.egress, origin: req.from, dest: req.to, earliest: req.earliest, deadline: req.deadline, baseline: req.baseline },
+      o,
+    );
+    const views = journeys.map((j) => {
+      const view = toView(tt, j, req.from, req.to);
+      const backup = backupFrom(tt, j, egress, o);
+      view.tags = ['víc kroků'];
+      view.step = {
+        extraSteps: stepsOf(walkMeters(tt, j) - req.baseline.meters),
+        extraSec: j.arrive - req.baseline.arrive,
+        backup: backup ? { line: tt.routes[backup.route].name, dep: backup.dep, arrive: backup.arrive } : null,
+      };
+      return view;
+    });
+    return { journeys: views, walkMeters: onFoot };
   }
 
   /** Které zastávky v okolí A ještě stihnou cíl a kdy nejpozději vyjít. */
   async nearby(req: WorkerApi['nearby']['req']): Promise<NearbyStop[]> {
     const tt = this.timetable();
-    const o: SearchOptions = {
-      slackSec: req.settings.slackSec,
-      maxRides: MAX_RIDES,
-      banned: new Set(req.settings.banned),
-      wheelchair: !!req.settings.wheelchair,
-      days: daysFor(tt, req.arriveBy),
-    };
+    const o = this.options(req.settings, req.arriveBy, req.live);
     if (!o.days.length) return [];
     const latest = latestDepartures(tt, req.arriveBy, req.egress, o);
     // Jedno jméno zastávky stačí jednou: to nástupiště, ze kterého se dá vyjít nejpozději.

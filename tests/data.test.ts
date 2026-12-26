@@ -1,8 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { RideView } from '../src/core/view';
 import { applyDistances } from '../src/data/access';
 import { distinctHits, hitFromFeature, parseCoordinates } from '../src/data/geocode';
-import { delayOf, parseDepartures } from '../src/data/live';
+import { parseDepartures } from '../src/data/live';
 import { loadPrefs, remember, savePrefs, togglePinned } from '../src/state/prefs';
 
 describe('adresy', () => {
@@ -42,15 +41,10 @@ describe('živá zpoždění', () => {
       { stop: { id: 'U1Z1P' }, route: { short_name: '22' }, departure_timestamp: { scheduled: '2026-12-28T08:01:00+01:00' }, delay: { is_available: false } },
     ],
   });
-  const ride = (line: string, dep: number): RideView =>
-    ({ line, dep, stops: [{ id: 'U1Z1P' }] }) as unknown as RideView;
-
-  it('páruje zpoždění na jízdu; bez známé polohy nic netvrdí', () => {
+  it('čte zpoždění z tabule; bez známé polohy nic netvrdí', () => {
     expect(live).toHaveLength(2);
-    const scheduled = Date.parse('2026-12-28T08:00:00+01:00') / 1000;
-    expect(delayOf(live, ride('9', scheduled))).toBe(180);
-    expect(delayOf(live, ride('9', scheduled + 600))).toBeNull();
-    expect(delayOf(live, ride('22', scheduled))).toBeNull();
+    expect(live[0]).toMatchObject({ line: '9', delaySec: 180, canceled: false });
+    expect(live[1].delaySec).toBeNull();
   });
 });
 

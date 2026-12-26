@@ -2,6 +2,7 @@
  * Spojení přeložené do tvaru, který umí obrazovka: jména, časy, zastávky.
  * Hledání běží ve workeru, takže jen tohle putuje do hlavního vlákna.
  */
+import { tripKey } from './livetrips';
 import type { Journey } from './search';
 import { FLAG_PHONE, FLAG_REQUEST, arrivalAt, departureAt, type Timetable, type Vehicle } from './timetable';
 import type { LatLng } from './types';
@@ -37,8 +38,15 @@ export interface RideView {
   patternIdx: number;
   fromPos: number;
   toPos: number;
+  /** Očekávané časy: jízdní řád plus zpoždění známé při hledání. */
   dep: number;
   arr: number;
+  /** Zpoždění započtené do časů (s); chybí, když o spoji nic nevím. */
+  delay?: number;
+  /** Klíč spoje pro živá data. */
+  trip: string;
+  /** Zastávky před nástupní, ať jde říct, jak daleko vůz je. */
+  approach: Array<{ id: string; name: string }>;
   /** Všechny zastávky od nástupu po výstup. */
   stops: StopView[];
 }
@@ -60,6 +68,16 @@ export interface WalkView {
 
 export type LegView = RideView | WalkView;
 
+/** Doplnění spojení z režimu „víc kroků“. */
+export interface StepInfo {
+  /** O kolik kroků víc než běžné spojení. */
+  extraSteps: number;
+  /** O kolik později v cíli (s); záporné = dřív. */
+  extraSec: number;
+  /** Kdyby první spoj ujel. */
+  backup: { line: string; dep: number; arrive: number } | null;
+}
+
 export interface JourneyView {
   depart: number;
   arrive: number;
@@ -71,6 +89,7 @@ export interface JourneyView {
   legs: LegView[];
   /** Jízdné slovy, null u čistě pěší cesty. */
   fare: string | null;
+  step?: StepInfo;
 }
 
 const PRAGUE_ZONES = new Set(['P', '0', 'B']);
@@ -132,8 +151,8 @@ export function toView(tt: Timetable, j: Journey, from: PlaceRef, to: PlaceRef):
         lng: s.lng,
         platform: s.platform,
         zone: s.zone,
-        arr: arrivalAt(tt, p, leg.trip, pos, leg.day),
-        dep: departureAt(tt, p, leg.trip, pos, leg.day),
+        arr: arrivalAt(tt, p, leg.trip, pos, leg.day) + (leg.delay ?? 0),
+        dep: departureAt(tt, p, leg.trip, pos, leg.day) + (leg.delay ?? 0),
         request: flag & (FLAG_REQUEST | FLAG_PHONE) ? true : undefined,
       });
     }
@@ -152,6 +171,9 @@ export function toView(tt: Timetable, j: Journey, from: PlaceRef, to: PlaceRef):
       toPos: leg.toPos,
       dep: leg.dep,
       arr: leg.arr,
+      delay: leg.delay,
+      trip: tripKey(leg.pattern, leg.trip, leg.day),
+      approach: Array.from(p.stops.subarray(Math.max(0, leg.fromPos - 25), leg.fromPos), (i) => ({ id: tt.stops[i].id, name: tt.stops[i].name })),
       stops,
     };
   });

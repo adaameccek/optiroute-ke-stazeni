@@ -1,4 +1,5 @@
 /** Zprávy mezi obrazovkou a výpočetním workerem. */
+import type { BoardRow, LiveTrip, VehicleRow } from '../core/livetrips';
 import type { Access } from '../core/raptor';
 import type { StopPlace } from '../core/stopsearch';
 import type { Vehicle } from '../core/timetable';
@@ -41,6 +42,23 @@ export interface PlanRequest {
   mode: 'dep' | 'arr';
   settings: SearchSettings;
   count: number;
+  /** Započítat živá zpoždění (hledá se přibližně „teď“). */
+  live: boolean;
+}
+
+export interface StepsRequest {
+  from: PlaceRef;
+  to: PlaceRef;
+  /** Kandidáti s velkým dosahem chůze. */
+  access: Access[];
+  egress: Access[];
+  /** Běžné chůze k zastávkám, pro náhradní spoj. */
+  nearEgress: Access[];
+  earliest: number;
+  deadline: number;
+  baseline: { meters: number; arrive: number; rides: number };
+  settings: SearchSettings;
+  live: boolean;
 }
 
 export interface PlanResult {
@@ -66,10 +84,14 @@ export interface NearbyStop {
 
 export interface WorkerApi {
   load: { req: { base: string }; res: { meta: DataMeta; places: StopPlace[] } };
-  access: { req: { place: PlaceRef; settings: SearchSettings }; res: AccessCandidate[] };
+  access: { req: { place: PlaceRef; settings: SearchSettings; limit?: number }; res: AccessCandidate[] };
   plan: { req: PlanRequest; res: PlanResult };
+  /** `walkMeters` = vlastní odhad celé cesty pěšky (i přes řeku po mostě). */
+  steps: { req: StepsRequest; res: { journeys: JourneyView[]; walkMeters: number } };
+  /** Nová živá data; vrací, co je o kterém spoji známo (podle klíče spoje). */
+  live: { req: { vehicles: VehicleRow[] | null; boards: BoardRow[] }; res: Array<[string, LiveTrip]> };
   nearby: {
-    req: { access: Access[]; egress: Access[]; arriveBy: number; settings: SearchSettings };
+    req: { access: Access[]; egress: Access[]; arriveBy: number; settings: SearchSettings; live: boolean };
     res: NearbyStop[];
   };
 }

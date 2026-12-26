@@ -11,6 +11,7 @@ import {
   type RideLeg,
   type SearchOptions,
 } from './raptor';
+import type { Overlay } from './livetrips';
 import { dayIndexOf, type Timetable, type Vehicle } from './timetable';
 
 export interface Journey extends RawJourney {
@@ -33,6 +34,8 @@ export interface PlanInput {
   slackSec: number;
   banned?: Vehicle[];
   wheelchair?: boolean;
+  /** Živá zpoždění a zrušené spoje. */
+  live?: Overlay;
   /** Kolik různých spojení chceme. */
   count?: number;
 }
@@ -52,13 +55,14 @@ export function daysFor(tt: Timetable, time: number): number[] {
   return [today - 1, today, today + 1].filter((d) => d >= 0 && d < tt.days.length);
 }
 
-function optionsOf(tt: Timetable, input: PlanInput): SearchOptions {
+export function optionsOf(tt: Timetable, input: PlanInput): SearchOptions {
   return {
     slackSec: input.slackSec,
     maxRides: MAX_RIDES,
     banned: new Set(input.banned ?? []),
     wheelchair: !!input.wheelchair,
     days: daysFor(tt, input.time),
+    live: input.live,
   };
 }
 

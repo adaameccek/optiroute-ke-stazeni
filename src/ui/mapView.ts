@@ -3,6 +3,7 @@
  * místa. Klepnutím do mapy se nastaví „odsud“ nebo „sem“.
  */
 import L from 'leaflet';
+import { haversineKm } from '../core/geo';
 import type { LatLng } from '../core/types';
 import type { JourneyView, PlaceRef, RideView } from '../core/view';
 import { el, esc } from './dom';
@@ -12,6 +13,7 @@ import type { Boarding } from './results';
 /** Šířka, od které je mapa na celé ploše a panel leží na ní (shodné se style.css). */
 const WIDE = '(min-width: 900px)';
 const PANEL = 456;
+const NEAR_VEHICLE_KM = 2;
 
 export interface MapCallbacks {
   onPick: (which: 'from' | 'to', at: LatLng) => void;
@@ -82,21 +84,24 @@ export class MapView {
     this.refit();
   }
 
-  /** Živá poloha vozu, na který se čeká; null ji z mapy sundá. */
-  showVehicle(ride: RideView | null, at: LatLng | null): void {
+  /** Živé polohy vozů vybraného spojení; první je ten, na který se čeká. */
+  showVehicles(vehicles: Array<{ ride: RideView; at: LatLng }>): void {
     this.vehicle.clearLayers();
-    if (!ride || !at) return;
-    const badge = `<span class="vehicle-pin" style="background:${ride.color};color:${ride.textColor}">${esc(ride.line)}</span>`;
-    L.marker([at.lat, at.lng], {
-      title: `Linka ${ride.line} teď`,
-      zIndexOffset: 1000,
-      icon: L.divIcon({ className: '', html: badge, iconSize: [36, 36], iconAnchor: [18, 18] }),
-    }).addTo(this.vehicle);
-    // Poprvé se mapa oddálí, aby byl vůz vidět; pak už se s ní nehýbe.
-    const id = `${ride.line}|${ride.dep}`;
-    if (id === this.shownVehicle || !this.bounds || this.visible(at)) return;
-    this.shownVehicle = id;
-    this.bounds.extend([at.lat, at.lng]);
+    for (const { ride, at } of vehicles) {
+      const badge = `<span class="vehicle-pin" style="background:${ride.color};color:${ride.textColor}">${esc(ride.line)}</span>`;
+      L.marker([at.lat, at.lng], {
+        title: `Linka ${ride.line} teď`,
+        zIndexOffset: 1000,
+        icon: L.divIcon({ className: '', html: badge, iconSize: [36, 36], iconAnchor: [18, 18] }),
+      }).addTo(this.vehicle);
+    }
+    const next = vehicles[0];
+    // Poprvé se mapa oddálí, aby byl blízký vůz vidět; pak už se s ní nehýbe.
+    // Vzdálený vůz by výřez roztáhl přes půl Prahy, o něm stačí text v popisu.
+    if (!next || next.ride.trip === this.shownVehicle || !this.bounds || this.visible(next.at)) return;
+    if (haversineKm(next.at, next.ride.stops[0]) > NEAR_VEHICLE_KM) return;
+    this.shownVehicle = next.ride.trip;
+    this.bounds.extend([next.at.lat, next.at.lng]);
     this.refit();
   }
 
@@ -176,7 +181,11 @@ export class MapView {
         this.dot(b.hint.exitAt, b.hint.targetKind === 'exit' ? '#c2333f' : '#7a4fb0', b.hint.targetKind === 'exit' ? `Výstup ${b.hint.exitLabel}` : `Přestup na ${b.hint.exitLabel}`, 6);
       }
     }
-    if (refit) this.fit(all);
+    if (refit) {
+      // Nový výřez: vůz se do něj bude muset přidat znovu.
+      this.shownVehicle = '';
+      this.fit(all);
+    }
   }
 
   /** Pěší, cyklistická nebo silniční trasa mimo MHD. */

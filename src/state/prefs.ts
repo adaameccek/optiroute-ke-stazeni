@@ -12,6 +12,10 @@ export interface Prefs {
   wheelchair: boolean;
   banned: Vehicle[];
   theme: 'auto' | 'light' | 'dark';
+  /** Režim „víc kroků“. */
+  steps: boolean;
+  /** O kolik minut později smím kvůli krokům dorazit. */
+  stepsExtraMin: number;
   pinned: PlaceRef[];
   recents: PlaceRef[];
 }
@@ -23,6 +27,8 @@ export const DEFAULT_PREFS: Prefs = {
   wheelchair: false,
   banned: [],
   theme: 'auto',
+  steps: false,
+  stepsExtraMin: 5,
   pinned: [],
   recents: [],
 };
@@ -52,6 +58,8 @@ export function loadPrefs(store: Store = localStorage): Prefs {
     wheelchair: raw.wheelchair === true,
     banned: Array.isArray(raw.banned) ? raw.banned : [],
     theme: raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : 'auto',
+    steps: raw.steps === true,
+    stepsExtraMin: typeof raw.stepsExtraMin === 'number' && raw.stepsExtraMin >= 0 ? raw.stepsExtraMin : DEFAULT_PREFS.stepsExtraMin,
     pinned: Array.isArray(raw.pinned) ? raw.pinned.filter(isPlace) : [],
     recents: Array.isArray(raw.recents) ? raw.recents.filter(isPlace).slice(0, RECENTS) : [],
   };

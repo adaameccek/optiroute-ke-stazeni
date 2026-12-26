@@ -4,8 +4,10 @@
  */
 import type { MetroData, PlatformLandmark } from '../core/boarding';
 import { haversineKm } from '../core/geo';
+import type { BoardRow, LiveTrip, VehicleRow } from '../core/livetrips';
 import { sharedAxis } from '../core/ribbon';
 import { tagJourneys } from '../core/search';
+import { STEPS_MAX_WALK_M, stepsOf, viewWalkMeters } from '../core/steps';
 import type { StopPlace } from '../core/stopsearch';
 import type { LatLng } from '../core/types';
 import type { JourneyView, PlaceRef, RideView } from '../core/view';
@@ -15,12 +17,12 @@ import { fetchAlerts, type Alert } from '../data/alerts';
 import { Planner } from '../data/client';
 import { loadLandmarks, loadMetro, rideGeometry } from '../data/extras';
 import { describePoint } from '../data/geocode';
-import { boardingStops, fetchDelays, fetchVehicle, liveOf, mergeLive, type LiveDeparture } from '../data/live';
+import { boardingStops, fetchBoards, fetchVehicles, outdated, positionOf } from '../data/live';
 import { route, walkDistances, type Profile, type Route } from '../data/osrm';
 import { loadPrefs, remember, samePlace, savePrefs, togglePinned } from '../state/prefs';
 import type { AccessCandidate, DataMeta, NearbyStop, PlanResult, SearchSettings } from '../worker/protocol';
 import { clear, el } from './dom';
-import { clock, countdown, dayLabel, duration, toLocalInput } from './format';
+import { clock, countdown, dayLabel, distance, duration, toLocalInput } from './format';
 import { icon, type IconName } from './icons';
 import { MapView } from './mapView';
 import { createPlaceInput } from './placeInput';
@@ -35,9 +37,13 @@ const DATA_BASE = new URL('/data/', location.origin).href;
 const REFINE_WAIT_MS = 1200;
 /** Jak často se ptát, jestli server nemá novější jízdní řád (s). */
 const RELOAD_AFTER_SEC = 3600;
-/** Jak často obnovit mimořádnosti a polohu vozu (s). */
+/** Jak často obnovit mimořádnosti a polohy vozů (s). */
 const ALERTS_EVERY_SEC = 120;
-const VEHICLE_EVERY_SEC = 15;
+const VEHICLES_EVERY_SEC = 20;
+/** Zpoždění mění hledání jen pro cesty zhruba teď (s). */
+const LIVE_HORIZON_SEC = 3 * 3600;
+/** Kolik zpřesněných pěších vzdáleností snese veřejný server v jednom dotazu. */
+const TABLE_LIMIT = 90;
 
 export function startApp(root: HTMLElement): void {
   const prefs = loadPrefs();
@@ -61,12 +67,18 @@ export function startApp(root: HTMLElement): void {
   let selected: string | null = null;
   let expanded: string | null = null;
   let nearby: NearbyStop[] | 'loading' | null = null;
-  let delays: LiveDeparture[] = [];
-  let delaysAt = 0;
+  let live = new Map<string, LiveTrip>();
+  let vehiclesAt = 0;
+  let boardsAt = 0;
+  /** Spojení z režimu „víc kroků“; null = ještě se počítá. */
+  let stepViews: JourneyView[] | null = [];
+  /** Okno, ve kterém se u kroků počítá i čistá chůze: [vyrazit, být v cíli]. */
+  let stepWindow: [number, number] | null = null;
+  /** Odhad celé cesty pěšky (m), než (nebo když) odpoví mapová služba. */
+  let walkEstimate = Infinity;
   let alerts: Alert[] = [];
   let alertsAt = 0;
   let alertsFailed = false;
-  let vehicleAt = 0;
   let searching = false;
   let message = '';
   let alternatives: Partial<Record<Profile, Route>> = {};
@@ -106,6 +118,26 @@ export function startApp(root: HTMLElement): void {
     el('button', { type: 'button', 'data-mode': value, 'aria-pressed': 'false', onclick: () => setMode(value) }, label),
   );
   const pinnedRow = el('div', { className: 'pinned' });
+  const stepsToggle = el('input', { type: 'checkbox', role: 'switch', checked: prefs.steps });
+  const stepsExtra = el(
+    'select',
+    { 'aria-label': 'O kolik později smíš kvůli krokům dorazit', hidden: !prefs.steps },
+    ...[[0, 'bez zdržení'], [5, 'klidně o 5 min později'], [10, 'klidně o 10 min později'], [20, 'klidně o 20 min později'], [40, 'klidně o 40 min později']].map(
+      ([v, text]) => el('option', { value: String(v), selected: v === prefs.stepsExtraMin }, String(text)),
+    ),
+  );
+  const stepsRow = el('div', { className: 'steps-row' }, el('label', { className: 'switch' }, stepsToggle, el('span', {}, 'Víc kroků')), stepsExtra);
+  stepsToggle.addEventListener('change', () => {
+    prefs.steps = stepsToggle.checked;
+    stepsExtra.hidden = !prefs.steps;
+    savePrefs(prefs);
+    void findSteps(searchSeq);
+  });
+  stepsExtra.addEventListener('change', () => {
+    prefs.stepsExtraMin = Number(stepsExtra.value);
+    savePrefs(prefs);
+    void findSteps(searchSeq);
+  });
   const notice = el('div', { className: 'notice', role: 'status', 'aria-live': 'polite' });
   const alternativesRow = el('div', { className: 'alternatives' });
   const list = el('div', { className: 'results' });
@@ -146,6 +178,7 @@ export function startApp(root: HTMLElement): void {
             el('button', { type: 'button', className: 'swap', 'aria-label': 'Prohodit odkud a kam', title: 'Prohodit', onclick: swap }, icon('swap', 18)),
           ),
           el('div', { className: 'when' }, el('div', { className: 'segmented', role: 'group', 'aria-label': 'Kdy' }, ...modeButtons), whenInput),
+          stepsRow,
           pinnedRow,
         ),
         notice,
@@ -336,10 +369,29 @@ export function startApp(root: HTMLElement): void {
     // Dřívější a pozdější spojení se počítají se stejnou chůzí jako ta zobrazená.
     const [access, egress] = same && walks ? walks : await Promise.all([accessFor(a), accessFor(b)]);
     walks = [access, egress];
-    return planner.call('plan', { from: a, to: b, access, egress, time: at, mode: direction, settings: settingsOf(), count: 5 });
+    return planner.call('plan', { from: a, to: b, access, egress, time: at, mode: direction, settings: settingsOf(), count: 5, live: nearNow(at) });
   }
 
-  async function search(): Promise<void> {
+  const nearNow = (at: number): boolean => Math.abs(at - nowSec()) < LIVE_HORIZON_SEC;
+
+  /** Předá workeru čerstvé polohy vozů a odjezdové tabule. */
+  async function updateLive(vehicles: VehicleRow[] | null, boards: BoardRow[] = []): Promise<void> {
+    if (!meta || (!vehicles && !boards.length)) return;
+    try {
+      live = new Map(await planner.call('live', { vehicles, boards }));
+    } catch {
+      // Bez živých dat se hledá dál podle řádu.
+    }
+  }
+
+  async function refreshVehicles(force: boolean): Promise<void> {
+    if (!meta || (!force && nowSec() - vehiclesAt < VEHICLES_EVERY_SEC)) return;
+    vehiclesAt = nowSec();
+    await updateLive(await fetchVehicles());
+  }
+
+  /** `recheck` = po hledání ověřit tabulemi a případně jednou přepočítat. */
+  async function search(recheck = true): Promise<void> {
     const seq = ++searchSeq;
     expanded = null;
     nearby = null;
@@ -365,8 +417,15 @@ export function startApp(root: HTMLElement): void {
       return;
     }
     searching = true;
+    stepViews = prefs.steps ? null : [];
+    stepWindow = null;
+    walkEstimate = Infinity;
     renderAll();
     try {
+      // Na polohy vozů se chvilku počká, ať se zpoždění započítá hned napoprvé.
+      if (mode === 'now' || nearNow(time)) {
+        await Promise.race([refreshVehicles(false), new Promise((done) => setTimeout(done, 2500))]);
+      }
       const at = mode === 'now' ? nowSec() : time;
       const res = await runPlan(at, mode === 'arr' ? 'arr' : 'dep');
       if (seq !== searchSeq) return;
@@ -387,7 +446,89 @@ export function startApp(root: HTMLElement): void {
     renderAll();
     void findAlternatives(seq);
     void drawSelected(true);
-    void refreshDelays(true);
+    void refreshBoards(seq, recheck);
+    void findSteps(seq);
+  }
+
+  /** Režim „víc kroků“: kam dojít dál, než je nutné, a odkud pak jet. */
+  async function findSteps(seq: number): Promise<void> {
+    if (!prefs.steps || !from || !to || !journeys.length) {
+      stepViews = [];
+      stepWindow = null;
+      renderResults();
+      return;
+    }
+    stepViews = null;
+    renderResults();
+    const [a, b] = [from, to];
+    const extra = prefs.stepsExtraMin * 60;
+    const arrive = Math.min(...journeys.map((j) => j.arrive));
+    const earliest = mode === 'arr' ? Math.max(...journeys.map((j) => j.depart)) - extra : mode === 'now' ? nowSec() : time;
+    const deadline = mode === 'arr' ? time : arrive + extra;
+    stepWindow = [earliest, deadline];
+    const fastest = journeys.find((j) => j.arrive === arrive)!;
+    const baseline = { meters: viewWalkMeters(fastest), arrive, rides: fastest.rides };
+    try {
+      const settings = { ...settingsOf(), maxMeters: STEPS_MAX_WALK_M };
+      const [access, egress] = await Promise.all([a, b].map((place) => planner.call('access', { place, settings, limit: 600 })));
+      const ask = async (acc: AccessCandidate[], egr: AccessCandidate[]): Promise<JourneyView[]> => {
+        const res = await planner.call('steps', {
+          from: a, to: b, access: acc, egress: egr, nearEgress: walks![1], earliest, deadline, baseline,
+          settings: settingsOf(), live: nearNow(earliest),
+        });
+        if (seq === searchSeq) walkEstimate = res.walkMeters;
+        return res.journeys;
+      };
+      const show = (all: JourneyView[]): void => {
+        // Spoj, který přidá jen pár kroků proti čisté chůzi a není o nic dřív v cíli,
+        // nemá smysl: to už je lepší jít celou cestu.
+        const walk = walkOption();
+        const found = all.filter(
+          (j) => !walk || walk.earliest + walk.sec > j.arrive + 120 || viewWalkMeters(j) > walk.meters + 400,
+        );
+        stepViews = found;
+        // Kdo má režim zapnutý, chce na mapě vidět hlavně navrženou chůzi.
+        if (found.length && !expanded && selected !== null) {
+          selected = found[0].key;
+          void drawSelected(true);
+        }
+        renderResults();
+      };
+      const found = await ask(access, egress);
+      if (seq !== searchSeq) return;
+      show(found);
+      if (!found.length) return;
+      // Dlouhá chůze se počítala odhadem. Skutečné trasy chvíli trvají (veřejný
+      // server pouští jeden dotaz za sekundu), proto se ověřují až po zobrazení.
+      const [acc, egr] = await Promise.all([refineUsed(a, access, found, 0), refineUsed(b, egress, found, -1)]);
+      if (seq !== searchSeq) return;
+      const checked = await ask(acc, egr);
+      if (seq !== searchSeq || expanded) return;
+      if (JSON.stringify(checked) !== JSON.stringify(found)) show(checked);
+    } catch {
+      if (seq !== searchSeq) return;
+      stepViews = [];
+      renderResults();
+    }
+  }
+
+  /** Skutečné pěší vzdálenosti k zastávkám, které režim kroků navrhl (a k nim blízkým). */
+  async function refineUsed(place: LatLng, list: AccessCandidate[], found: JourneyView[], leg: 0 | -1): Promise<AccessCandidate[]> {
+    const used = found
+      .map((j) => j.legs.at(leg))
+      .filter((l) => l?.kind === 'walk')
+      .map((l) => (leg === 0 ? l!.to : l!.from) as LatLng);
+    const near = list.filter((c) => used.some((u) => haversineKm(u, c) < 0.6)).slice(0, TABLE_LIMIT);
+    if (!near.length) return list;
+    const meters = await walkDistances(place, near);
+    if (!meters) return list;
+    const real = new Map(near.map((c, i) => [c.stop, meters[i]]));
+    return list.map((c) => {
+      const m = real.get(c.stop);
+      return c.meters === 0 || m === null || m === undefined || m < c.meters / 2.5
+        ? c
+        : { ...c, meters: Math.round(m), sec: Math.round(m / prefs.speed + c.depthSec) };
+    });
   }
 
   /** U „Příjezd do“ je nahoře nejpozdější odchod, jinak nejdřívější. */
@@ -420,7 +561,7 @@ export function startApp(root: HTMLElement): void {
     }
     searching = false;
     renderResults();
-    void refreshDelays(true);
+    void refreshBoards(searchSeq, false);
   }
 
   async function findAlternatives(seq: number): Promise<void> {
@@ -432,21 +573,27 @@ export function startApp(root: HTMLElement): void {
         if (seq !== searchSeq || !r) return;
         alternatives[p] = r;
         renderAlternatives();
+        if (p === 'foot' && prefs.steps) renderResults();
       }),
     );
   }
 
-  async function refreshDelays(force: boolean): Promise<void> {
-    if (!journeys.length || (!force && nowSec() - delaysAt < 30)) return;
+  /**
+   * Odjezdové tabule nástupních zastávek: zrušené spoje a zpoždění vozů, které
+   * ještě nevyjely. Když se tím spojení změní, hledá se znovu (jednou).
+   */
+  async function refreshBoards(seq: number, research = true): Promise<void> {
+    if (!journeys.length) return;
     const stops = boardingStops(journeys, nowSec());
     if (!stops.length) return;
-    delaysAt = nowSec();
-    const seq = searchSeq;
-    const fresh = await fetchDelays(stops);
+    boardsAt = nowSec();
+    const boards = await fetchBoards(stops);
     if (seq !== searchSeq) return;
-    delays = mergeLive(delays, fresh, nowSec());
+    await updateLive(null, boards);
+    if (seq !== searchSeq) return;
+    if (research && !expanded && outdated(journeys, live, 90)) return void search(false);
     renderResults();
-    void refreshVehicle();
+    drawVehicles();
   }
 
   async function refreshAlerts(force: boolean): Promise<void> {
@@ -462,40 +609,29 @@ export function startApp(root: HTMLElement): void {
     renderFooter();
   }
 
-  /** Vůz, na který se u vybraného spojení čeká nebo ve kterém se jede. Metro polohu nehlásí. */
-  function trackedRide(): { ride: RideView; tripId: string } | null {
+  /** Všechny vozy vybraného spojení, které hlásí polohu. Metro ji nehlásí. */
+  function drawVehicles(): void {
     const now = nowSec();
-    const journey = journeys.find((j) => j.key === selected);
-    const ride = journey?.legs.find((l): l is RideView => l.kind === 'ride' && l.arr > now);
-    if (!ride || ride.vehicle === 'metro' || ride.dep - now > 30 * 60) return null;
-    const tripId = liveOf(delays, ride)?.tripId;
-    return tripId ? { ride, tripId } : null;
+    const journey = shown().find((j) => j.key === selected);
+    const rides = journey?.legs.filter((l): l is RideView => l.kind === 'ride' && l.arr > now - 120) ?? [];
+    map.showVehicles(
+      rides.flatMap((ride) => {
+        const at = positionOf(live, ride, now);
+        return at ? [{ ride, at }] : [];
+      }),
+    );
   }
 
-  async function refreshVehicle(): Promise<void> {
-    const target = trackedRide();
-    if (!target) {
-      map.showVehicle(null, null);
-      return;
-    }
-    if (nowSec() - vehicleAt < VEHICLE_EVERY_SEC) return;
-    vehicleAt = nowSec();
-    const seq = mapSeq;
-    const position = await fetchVehicle(target.tripId);
-    if (seq !== mapSeq) return;
-    // Starší poloha než tři minuty by jen mátla.
-    map.showVehicle(target.ride, position && nowSec() - position.at < 180 ? position : null);
-  }
+  const shown = (): JourneyView[] => [...(stepViews ?? []), ...journeys];
 
   /* ------------------------------------------------------------------ mapa */
 
   async function drawSelected(refit: boolean): Promise<void> {
     const seq = ++mapSeq;
-    const journey = journeys.find((j) => j.key === selected);
-    vehicleAt = 0;
+    const journey = shown().find((j) => j.key === selected);
     if (!journey || !meta) {
       map.clearPath();
-      map.showVehicle(null, null);
+      map.showVehicles([]);
       return;
     }
     const shapes = DATA_BASE + meta.shapes;
@@ -505,6 +641,7 @@ export function startApp(root: HTMLElement): void {
     );
     if (seq !== mapSeq) return;
     map.showJourney(journey, rideLines, boarding, refit);
+    drawVehicles();
     // Pěší úseky se hned kreslí rovně; skutečná trasa dorazí ze serveru později.
     const walked = await Promise.all(
       journey.legs.map(async (leg, i) => {
@@ -569,6 +706,58 @@ export function startApp(root: HTMLElement): void {
     }
   }
 
+  function showAlternative(r: Route, walking: boolean): void {
+    mapSeq++;
+    selected = null;
+    expanded = null;
+    renderResults();
+    map.showVehicles([]);
+    showMap(true);
+    map.showRoute(r.geometry, walking);
+  }
+
+  /** Celá cesta pěšky, když se v režimu kroků vejde do povoleného času. */
+  function walkOption(): { route: Route | undefined; meters: number; sec: number; earliest: number } | null {
+    const route = alternatives.foot;
+    const meters = route?.meters ?? walkEstimate;
+    if (!prefs.steps || !stepWindow || !journeys.length || !Number.isFinite(meters)) return null;
+    const sec = meters / prefs.speed;
+    const [earliest, deadline] = stepWindow;
+    return earliest + sec > deadline ? null : { route, meters, sec, earliest };
+  }
+
+  function walkCard(): HTMLElement | null {
+    const walk = walkOption();
+    if (!walk) return null;
+    const { route, meters, sec, earliest } = walk;
+    const later = Math.round((earliest + sec - Math.min(...journeys.map((j) => j.arrive))) / 60);
+    return el(
+      'article',
+      { className: 'card walk-card' },
+      el(
+        'button',
+        {
+          type: 'button',
+          className: 'card-head',
+          onclick: () => showAlternative(route ?? { geometry: [from!, to!], meters, seconds: sec }, true),
+        },
+        el(
+          'span',
+          { className: 'row top' },
+          el('span', { className: 'times' }, el('b', {}, 'Celé pěšky')),
+          el('span', { className: 'duration' }, duration(sec)),
+        ),
+        el(
+          'span',
+          { className: 'row advice' },
+          `≈ ${stepsOf(meters).toLocaleString('cs-CZ')} kroků a ${distance(meters)}. ` +
+            (later > 0 ? `Dorazíš o ${later} min později než spojem.` : later < 0 ? `Dorazíš o ${-later} min dřív než spojem.` : 'Dorazíš stejně jako spojem.'),
+        ),
+        el('span', { className: 'row from' }, `${clock(earliest)} vyjít, ${clock(earliest + sec)} v cíli`),
+      ),
+    );
+  }
+
   function renderAlternatives(): void {
     clear(alternativesRow);
     const items: Array<[Profile, IconName, string, string]> = [
@@ -587,13 +776,7 @@ export function startApp(root: HTMLElement): void {
             type: 'button',
             title,
             onclick: () => {
-              mapSeq++;
-              selected = null;
-              expanded = null;
-              renderResults();
-              map.showVehicle(null, null);
-              showMap(true);
-              map.showRoute(r.geometry, profile === 'foot');
+              showAlternative(r, profile === 'foot');
             },
           },
           icon(symbol, 15),
@@ -610,14 +793,15 @@ export function startApp(root: HTMLElement): void {
     if (!journeys.length) return;
     const ctx: ResultsContext = {
       now: nowSec(),
-      delays,
+      live,
+      steps: prefs.steps,
       alerts,
       metro,
       landmarks,
       wheelchair: prefs.wheelchair,
       expanded,
       selected,
-      axis: sharedAxis(journeys),
+      axis: sharedAxis(shown()),
       nearby,
       onToggle: (key) => {
         expanded = expanded === key ? null : key;
@@ -641,6 +825,24 @@ export function startApp(root: HTMLElement): void {
         icon(above ? 'chevron-up' : 'chevron-down', 15),
         direction === 'earlier' ? ' Dřívější spojení' : ' Pozdější spojení',
       );
+    if (prefs.steps) {
+      const walk = walkCard();
+      const found = stepViews ?? [];
+      list.append(
+        el(
+          'section',
+          { className: 'step-results', 'aria-label': 'Víc kroků' },
+          el('h2', {}, 'Víc kroků'),
+          stepViews === null ? el('p', { className: 'muted' }, 'Hledám, kam se dá dojít dál…') : null,
+          ...found.map((j) => journeyCard(j, ctx)),
+          walk,
+          stepViews !== null && !found.length && !walk
+            ? el('p', { className: 'muted' }, 'Teď to nevychází: dál pěšky by tě to zdrželo víc, než máš povoleno. Níž jsou nejrychlejší spojení.')
+            : null,
+        ),
+        el('h2', { className: 'list-title' }, 'Nejrychlejší spojení'),
+      );
+    }
     // Tlačítko sedí na tom konci seznamu, kam nová spojení přibudou.
     const latestFirst = mode === 'arr';
     list.append(moreButton(latestFirst ? 'later' : 'earlier', true));
@@ -657,7 +859,7 @@ export function startApp(root: HTMLElement): void {
     renderResults();
     try {
       const [access, egress] = walks!;
-      const rows = await planner.call('nearby', { access, egress, arriveBy: j.arrive, settings: settingsOf() });
+      const rows = await planner.call('nearby', { access, egress, arriveBy: j.arrive, settings: settingsOf(), live: nearNow(j.arrive) });
       if (expanded !== j.key) return;
       // Při hledání „teď“ nemá smysl radit odchod, který už uplynul.
       nearby = mode === 'now' ? rows.filter((r) => r.leaveBy >= nowSec() - 60) : rows;
@@ -783,9 +985,22 @@ export function startApp(root: HTMLElement): void {
       void search();
       return;
     }
-    void refreshDelays(false);
     void refreshAlerts(false);
-    void refreshVehicle();
+    void refreshLive();
+  }
+
+  /** Průběžná obnova: polohy vozů každých 20 s, tabule každou půlminutu. */
+  async function refreshLive(): Promise<void> {
+    if (!journeys.length || searching || !nearNow(journeys[0].depart)) return;
+    const seq = searchSeq;
+    if (nowSec() - boardsAt >= 30) await refreshBoards(seq, false);
+    if (nowSec() - vehiclesAt < VEHICLES_EVERY_SEC) return;
+    await refreshVehicles(false);
+    if (seq !== searchSeq) return;
+    // Rozbalený popis se pod rukama nepřehazuje, jen se upozorní.
+    if (mode === 'now' && !expanded && outdated(journeys, live, 120) && nowSec() - searchedAt > 45) return void search(false);
+    renderResults();
+    drawVehicles();
   }
 
   setInterval(tick, 5_000);

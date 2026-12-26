@@ -15,11 +15,12 @@ import {
 } from '../core/boarding';
 import { haversineKm } from '../core/geo';
 import { segments, type Placement } from '../core/ribbon';
+import { stepsOf, viewWalkMeters } from '../core/steps';
 import type { LatLng } from '../core/types';
 import type { JourneyView, LegView, RideView, WalkView } from '../core/view';
 import { alertsFor, type Alert, type JourneyAlert } from '../data/alerts';
 import { loadStationSchema } from '../data/extras';
-import { liveOf, riskyTransfers, type LiveDeparture } from '../data/live';
+import { approachOf, expected, riskyTransfers, statusOf, type Live } from '../data/live';
 import type { NearbyStop } from '../worker/protocol';
 import { el } from './dom';
 import { clock, countdown, dayLabel, distance, duration, plural } from './format';
@@ -28,7 +29,9 @@ import { stationDiagramSvg } from './stationDiagram';
 
 export interface ResultsContext {
   now: number;
-  delays: LiveDeparture[];
+  live: Live;
+  /** Zapnutý režim „víc kroků“: u spojení se ukazuje počet kroků. */
+  steps: boolean;
   alerts: Alert[];
   metro: MetroData | null;
   landmarks: PlatformLandmark[];
@@ -60,14 +63,46 @@ export function lineBadge(ride: RideView): HTMLElement {
 
 /** Stav konkrétní jízdy podle živých dat; bez dat se netvrdí nic. */
 function liveBadge(ctx: ResultsContext, ride: RideView): HTMLElement | null {
-  const live = liveOf(ctx.delays, ride);
-  if (!live) return null;
-  if (live.canceled) return el('span', { className: 'live canceled' }, 'zrušeno');
-  if (live.delaySec === null) return null;
-  const min = Math.round(live.delaySec / 60);
-  return min >= 1
-    ? el('span', { className: 'live late' }, `+${min} min`)
-    : el('span', { className: 'live ontime' }, 'včas');
+  const { canceled, delaySec } = statusOf(ctx.live, ride);
+  if (canceled) return el('span', { className: 'live canceled' }, 'zrušeno');
+  if (delaySec === null) return null;
+  const min = Math.round(delaySec / 60);
+  if (min >= 1) return el('span', { className: 'live late' }, `+${min} min`);
+  return el('span', { className: 'live ontime' }, min <= -1 ? `${-min} min napřed` : 'včas');
+}
+
+/** Kde je vůz, na který se čeká. */
+function approachLine(ctx: ResultsContext, ride: RideView): HTMLElement | null {
+  const at = approachOf(ctx.live, ride);
+  if (!at || ride.dep < ctx.now - 60) return null;
+  return el(
+    'p',
+    { className: 'approach' },
+    el('span', { className: 'pulse', 'aria-hidden': 'true' }),
+    `Vůz je teď u zastávky ${at.stop}, k tobě mu ${at.away === 1 ? 'zbývá 1 zastávka' : at.away < 5 ? `zbývají ${at.away} zastávky` : `zbývá ${at.away} zastávek`}.`,
+  );
+}
+
+/** Rada z režimu „víc kroků“: kam dojít a co dělat, když to nevyjde. */
+function stepAdvice(j: JourneyView): HTMLElement | null {
+  const all = rides(j);
+  const first = all[0];
+  if (!j.step || !first) return null;
+  const { extraSteps, extraSec, backup } = j.step;
+  const min = Math.round(extraSec / 60);
+  const arrival = min >= 1 ? `v cíli o ${min} min později` : min <= -1 ? `v cíli o ${-min} min dřív` : 'v cíli stejně';
+  // Delší chůze může být na začátku (nastoupit dál) i na konci (vystoupit dřív).
+  const walked = (leg: LegView): boolean => leg.kind === 'walk' && (leg.meters ?? 0) >= 250;
+  const start = walked(j.legs[0]) ? `Popojdi na ${first.stops[0].name} a nastup až tam` : '';
+  const off = all[all.length - 1].stops[all[all.length - 1].stops.length - 1].name;
+  const end = walked(j.legs[j.legs.length - 1]) ? `${start ? 'vystup' : 'Vystup'} už na ${off} a zbytek dojdi` : '';
+  return el(
+    'span',
+    { className: 'row advice' },
+    el('b', {}, [start, end].filter(Boolean).join(', ') || `Přestup přes ${first.stops[first.stops.length - 1].name} s delší chůzí`),
+    `: o ${extraSteps.toLocaleString('cs-CZ')} kroků víc, ${arrival}.`,
+    backup && start ? el('small', {}, ` Kdyby ujel, ${backup.line} jede v ${clock(backup.dep)} a budeš tam v ${clock(backup.arrive)}.`) : null,
+  );
 }
 
 function ribbon(j: JourneyView, ctx: ResultsContext): HTMLElement {
@@ -109,9 +144,9 @@ function spoken(j: JourneyView): string {
 function cardWarning(j: JourneyView, ctx: ResultsContext, alerts: JourneyAlert[]): HTMLElement | null {
   const warn = (text: string, kind = ''): HTMLElement =>
     el('span', { className: `card-warn ${kind}` }, icon('warning', 14), el('span', {}, text));
-  const canceled = rides(j).find((r) => liveOf(ctx.delays, r)?.canceled);
+  const canceled = rides(j).find((r) => statusOf(ctx.live, r).canceled);
   if (canceled) return warn(`Spoj linky ${canceled.line} v ${clock(canceled.dep)} je zrušený.`, 'bad');
-  const risk = [...riskyTransfers(j, ctx.delays)][0];
+  const risk = [...riskyTransfers(j, ctx.live)][0];
   if (risk !== undefined) {
     const ride = j.legs[risk] as RideView;
     return warn(`Přestup na linku ${ride.line} nejspíš nestihneš.`, 'bad');
@@ -146,12 +181,13 @@ export function journeyCard(j: JourneyView, ctx: ResultsContext): HTMLElement {
       ),
       el('span', { className: 'duration' }, duration(j.arrive - j.depart)),
     ),
+    stepAdvice(j),
     first
       ? el(
           'span',
           { className: 'row from' },
           el('span', { className: 'countdown', 'data-depart': String(j.depart) }, countdown(j.depart, ctx.now)),
-          el('span', { className: 'from-stop' }, `${clock(first.dep)} z ${first.stops[0].name}`),
+          el('span', { className: 'from-stop' }, `${clock(expected(ctx.live, first).dep)} z ${first.stops[0].name}`),
           first.stops[0].platform ? el('span', { className: 'platform' }, first.stops[0].platform) : null,
           liveBadge(ctx, first),
         )
@@ -161,7 +197,7 @@ export function journeyCard(j: JourneyView, ctx: ResultsContext): HTMLElement {
     el(
       'span',
       { className: 'row foot' },
-      el('span', { className: 'tags' }, j.tags.join(' · ')),
+      el('span', { className: 'tags' }, [...(j.step ? [] : j.tags), ctx.steps ? `≈ ${stepsOf(viewWalkMeters(j)).toLocaleString('cs-CZ')} kroků` : ''].filter(Boolean).join(' · ')),
       el('span', { className: 'fare' }, [transfers, j.fare ?? ''].filter(Boolean).join(' · ')),
     ),
     cardWarning(j, ctx, alerts),
@@ -349,6 +385,7 @@ function rideRow(
       ride.substitute ? el('span', { className: 'muted' }, 'náhradní doprava') : null,
       liveBadge(ctx, ride),
     ),
+    approachLine(ctx, ride),
     boarding ? hintBlock(j, boarding, ctx, i) : surfaceRow(j, ride, i),
     between.length
       ? el(
@@ -438,7 +475,7 @@ function alertsBlock(j: JourneyView, alerts: JourneyAlert[]): HTMLElement | null
 
 export function journeyDetail(j: JourneyView, ctx: ResultsContext, alerts: JourneyAlert[]): HTMLElement {
   const boarding = boardingFor(j, ctx.metro, ctx.wheelchair);
-  const risky = riskyTransfers(j, ctx.delays);
+  const risky = riskyTransfers(j, ctx.live);
   const steps = el('ol', { className: 'timeline' });
   const start = j.legs[0];
   steps.append(step('end', '', stopLine(j.depart, start.kind === 'walk' ? start.from.name : start.stops[0].name)));

@@ -8,7 +8,12 @@ a MHD, podle skutečného jízdního řádu PID.
 - do kterého vozu metra nastoupit a kudy ven,
 - kam od cíle zpátky nejlíp dojít na zastávku,
 - pro srovnání, za jak dlouho by to bylo pěšky, na kole nebo autem,
-- živě zpoždění, zrušené spoje, varování na přestup, mimořádnosti a výluky PID a poloha vozu.
+- hledání počítá s živým zpožděním a zrušenými spoji, varuje na přestup, ukazuje mimořádnosti
+  a výluky PID,
+- na mapě živě vozy (i metro) a v popisu, kolik zastávek vozu zbývá,
+- **Víc kroků**: navrhne dojít dál na zastávku nebo vystoupit dřív (nebo jít rovnou pěšky),
+  pokud tím dorazíte nejvýš o zvolený počet minut později, a řekne, co jede, kdyby navržený
+  spoj ujel. Kroky jsou odhad z délky chůze, appka je neměří.
 
 Všechny druhy PID: metro, tramvaje, autobusy, trolejbusy, vlaky, přívozy a lanovka.
 Hledá se přímo v prohlížeči (RAPTOR ve web workeru), žádný vlastní server na hledání není.
@@ -40,7 +45,10 @@ ukazuje jen jízdní řád.
 
 ## Co neumí
 
-- Živá data nalezené spojení popisují a varují; samotné hledání počítá podle jízdního řádu.
+- Zpoždění v hledání platí jen pro cesty do tří hodin od teď a bere se dnešní stav vozu.
+- Mimořádnosti hledání neřídí, jen varují.
+- Skutečné pěší vzdálenosti a kreslení chůze závisí na veřejném serveru OSRM; když neodpovídá,
+  appka počítá s vlastním odhadem.
 - Mimořádnosti vede PID po linkách, takže nejde poznat, jestli se týkají použitého úseku.
 - Jen PID, tedy Praha a Střední Čechy. Doba autem je bez dopravní situace.
 
