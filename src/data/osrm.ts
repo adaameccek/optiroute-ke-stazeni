@@ -63,8 +63,11 @@ export function route(profile: Profile, from: LatLng, to: LatLng): Promise<Route
   return hit;
 }
 
+/** Tabulky vzdáleností server hlídá přísněji než trasy: po odmítnutí se jednou zopakují. */
+const TABLE_RETRY_MS = 8000;
+
 /** Pěší vzdálenosti z jednoho bodu k mnoha; null = služba neodpověděla. */
-export async function walkDistances(from: LatLng, to: LatLng[]): Promise<Array<number | null> | null> {
+export async function walkDistances(from: LatLng, to: LatLng[], retry = true): Promise<Array<number | null> | null> {
   if (!to.length) return [];
   try {
     const coords = [from, ...to].map(coord).join(';');
@@ -72,6 +75,10 @@ export async function walkDistances(from: LatLng, to: LatLng[]): Promise<Array<n
     const res = await fetch(`${BASE}/routed-foot/table/v1/foot/${coords}?sources=0&annotations=distance`, {
       signal: AbortSignal.timeout(10_000),
     });
+    if (res.status === 429 && retry) {
+      await new Promise((done) => setTimeout(done, TABLE_RETRY_MS));
+      return walkDistances(from, to, false);
+    }
     if (!res.ok) return null;
     const data = (await res.json()) as { code?: string; distances?: Array<Array<number | null>> };
     return data.code === 'Ok' && data.distances ? data.distances[0].slice(1) : null;
