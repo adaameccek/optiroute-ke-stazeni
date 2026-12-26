@@ -48,12 +48,13 @@ describe('živý stav spojení', () => {
     expect(outdated([trip], delays({ 22: null }, { canceled: true }), 90)).toBe(true);
   });
 
-  it('ukáže, kde vůz je, jen dokud je poloha čerstvá', () => {
+  it('ukáže, kde vůz je nebo kde byl naposledy, nejvýš čtvrt hodiny zpátky', () => {
     const next = { ...ride('9', 5 * MIN, 15 * MIN), approach: [{ id: 'a', name: 'Anděl' }, { id: 'b', name: 'Arbes' }, { id: 'c', name: 'Újezd' }] } as RideView;
     const live = delays({ 9: 0 }, { lat: 50, lng: 14, at: 1000, lastStopId: 'b' });
     expect(approachOf(live, next)).toEqual({ stop: 'Arbes', away: 2 });
     expect(positionOf(live, next, 1100)).toMatchObject({ lat: 50, lng: 14 });
-    expect(positionOf(live, next, 1300)).toBeNull();
+    expect(positionOf(live, next, 1300)).toMatchObject({ at: 1000 });
+    expect(positionOf(live, next, 1000 + 16 * 60)).toBeNull();
   });
 
   it('zrušený spoj projde z tabule', () => {

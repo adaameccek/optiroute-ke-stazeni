@@ -16,7 +16,7 @@ const PANEL = 456;
 const NEAR_VEHICLE_KM = 2;
 
 export interface MapCallbacks {
-  onPick: (which: 'from' | 'to', at: LatLng) => void;
+  onPick: (which: 'from' | 'via' | 'to', at: LatLng) => void;
 }
 
 /** Podklad bez API klíče; světlou i tmavou podobu dělá CSS filtr nad dlaždicemi. */
@@ -33,6 +33,7 @@ export class MapView {
   private bounds: L.LatLngBounds | null = null;
   /** Jízda, jejíž vůz už jsme jednou ukázali. */
   private shownVehicle = '';
+  private readonly markers = new Map<string, L.Marker>();
 
   constructor(
     container: HTMLElement,
@@ -50,7 +51,7 @@ export class MapView {
     this.map.on('click', (e: L.LeafletMouseEvent) => {
       const at = { lat: e.latlng.lat, lng: e.latlng.lng };
       const popup = L.popup({ closeButton: false, className: 'pick' }).setLatLng(e.latlng);
-      const choose = (which: 'from' | 'to') => () => {
+      const choose = (which: 'from' | 'via' | 'to') => () => {
         this.map.closePopup(popup);
         this.callbacks.onPick(which, at);
       };
@@ -59,6 +60,7 @@ export class MapView {
           'div',
           { className: 'pick-buttons' },
           el('button', { type: 'button', onclick: choose('from') }, 'Odsud'),
+          el('button', { type: 'button', onclick: choose('via') }, 'Přes'),
           el('button', { type: 'button', onclick: choose('to') }, 'Sem'),
         ),
       );
@@ -85,15 +87,36 @@ export class MapView {
   }
 
   /** Živé polohy vozů vybraného spojení; první je ten, na který se čeká. */
-  showVehicles(vehicles: Array<{ ride: RideView; at: LatLng }>): void {
-    this.vehicle.clearLayers();
+  showVehicles(vehicles: Array<{ ride: RideView; at: LatLng & { at?: number } }>): void {
+    const now = Date.now() / 1000;
+    const seen = new Set<string>();
     for (const { ride, at } of vehicles) {
-      const badge = `<span class="vehicle-pin" style="background:${ride.color};color:${ride.textColor}">${esc(ride.line)}</span>`;
-      L.marker([at.lat, at.lng], {
-        title: `Linka ${ride.line} teď`,
-        zIndexOffset: 1000,
-        icon: L.divIcon({ className: '', html: badge, iconSize: [36, 36], iconAnchor: [18, 18] }),
-      }).addTo(this.vehicle);
+      seen.add(ride.trip);
+      // Starší poloha se ukáže bledě a s popiskem, kdy tam vůz byl naposledy.
+      const age = at.at ? Math.max(0, now - at.at) : 0;
+      const old = age > 120;
+      const title = old ? `Linka ${ride.line}: naposledy tady před ${Math.round(age / 60)} min` : `Linka ${ride.line} teď`;
+      const badge =
+        `<span class="vehicle-pin${old ? ' old' : ''}" style="background:${ride.color};color:${ride.textColor}">${esc(ride.line)}</span>` +
+        (old ? `<span class="vehicle-age">před ${Math.round(age / 60)} min</span>` : '');
+      const icon = L.divIcon({ className: 'vehicle-marker', html: badge, iconSize: [36, 36], iconAnchor: [18, 18] });
+      const known = this.markers.get(ride.trip);
+      if (!known) {
+        this.markers.set(ride.trip, L.marker([at.lat, at.lng], { title, zIndexOffset: 1000, icon }).addTo(this.vehicle));
+        continue;
+      }
+      // Vůz se po mapě posune plynule, ne skokem.
+      const element = known.getElement();
+      element?.classList.add('gliding');
+      known.setLatLng([at.lat, at.lng]);
+      known.setIcon(icon);
+      known.getElement()?.classList.add('gliding');
+      setTimeout(() => known.getElement()?.classList.remove('gliding'), 1500);
+    }
+    for (const [trip, marker] of this.markers) {
+      if (seen.has(trip)) continue;
+      this.vehicle.removeLayer(marker);
+      this.markers.delete(trip);
     }
     const next = vehicles[0];
     // Poprvé se mapa oddálí, aby byl blízký vůz vidět; pak už se s ní nehýbe.
@@ -115,9 +138,9 @@ export class MapView {
     return point.x > left + edge && point.x < box.offsetWidth - edge && point.y > edge && point.y < box.offsetHeight - edge;
   }
 
-  setEnds(from: PlaceRef | null, to: PlaceRef | null, refit: boolean): void {
+  setEnds(from: PlaceRef | null, to: PlaceRef | null, refit: boolean, via: PlaceRef | null = null): void {
     this.ends.clearLayers();
-    for (const [which, place] of [['from', from], ['to', to]] as const) {
+    for (const [which, place] of [['from', from], ['via', via], ['to', to]] as const) {
       if (!place) continue;
       const marker = L.marker([place.lat, place.lng], {
         draggable: true,
@@ -132,7 +155,7 @@ export class MapView {
     }
     if (refit) {
       this.path.clearLayers();
-      this.fit([from, to].filter((p): p is PlaceRef => !!p));
+      this.fit([from, via, to].filter((p): p is PlaceRef => !!p));
     }
   }
 

@@ -58,11 +58,11 @@ def log(msg: str) -> None:
 # Stažení feedu
 # --------------------------------------------------------------------------- #
 
-def download_feed(cache_dir: str, url: str = FEED_URL) -> tuple[str, str]:
+def download_feed(cache_dir: str, url: str = FEED_URL, name: str = "PID_GTFS.zip") -> tuple[str, str]:
     """Vrátí (cesta k zipu, Last-Modified). Nestahuje, když se nic nezměnilo."""
     os.makedirs(cache_dir, exist_ok=True)
-    path = os.path.join(cache_dir, "PID_GTFS.zip")
-    state_path = os.path.join(cache_dir, "feed-state.json")
+    path = os.path.join(cache_dir, name)
+    state_path = os.path.join(cache_dir, "feed-state.json" if name == "PID_GTFS.zip" else f"{name}.state.json")
     state = {}
     if os.path.exists(state_path):
         with open(state_path, encoding="utf-8") as f:
@@ -317,6 +317,166 @@ def read_stop_times(z, trips):
     return by_trip
 
 
+# --------------------------------------------------------------------------- #
+# Další sítě přilité k PID
+# --------------------------------------------------------------------------- #
+
+# Vlaky po celé republice z CIS jízdních řádů (CC0, sestavuje projekt Oběhy).
+TRAINS_URL = "https://motis.obehy.cz/get-feeds/cz-czptt-gtfs.zip"
+# Městská a trolejbusová doprava v Pardubicích z celostátních jízdních řádů (CC BY 4.0, Oběhy).
+CITY_URL = "https://motis.obehy.cz/get-feeds/cz-jdf-filtered-gtfs.zip"
+CITY_AGENCY = "jdf:agency:63217066:1"
+# Linku 21 dopravce zrušil, ač ji zdroj ještě vede; 902 a 906 veřejnosti neslouží.
+CITY_SKIP = {"21", "902", "906"}
+# Dopravci, u kterých se jméno ukazuje u vlaku (kvůli jízdence a volným místům).
+OPERATORS = ("RegioJet", "Leo Express", "ARRIVA", "GW Train")
+
+
+def train_number(short: str) -> str:
+    """„rj 1009“ i „R 1094“ -> „1009“, „1094“."""
+    found = re.findall(r"\d+", short or "")
+    return found[-1] if found else ""
+
+
+def nearby_stop(grid, lat: float, lon: float, max_m: float):
+    cell = (int(lat / 0.005), int(lon / 0.005))
+    best = None
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            for s in grid.get((cell[0] + dy, cell[1] + dx), ()):
+                d = haversine_m((lat, lon), (s[0], s[1]))
+                if d <= max_m and (best is None or d < best[0]):
+                    best = (d, s[2])
+    return best[1] if best else None
+
+
+def add_trains(z, days, trips, by_trip, routes_raw, stops_by_id) -> int:
+    """Vlaky z celé republiky nahradí vlaky PID (ty končí na hranici Středních Čech).
+
+    Linkové číslo PID (S7, R10…) a pásma se převezmou, kde jde o stejný vlak."""
+    masks = service_masks(z, days)
+    routes = {r["route_id"]: r for r in rows(z, "routes.txt")}
+    agencies = {r.get("agency_id", ""): r.get("agency_name", "") for r in rows(z, "agency.txt")}
+    incoming = {r["trip_id"]: r for r in rows(z, "trips.txt") if masks.get(r["service_id"], 0)}
+    cols = ("trip_id", "stop_sequence", "stop_id", "arrival_time", "departure_time", "pickup_type", "drop_off_type")
+    times: dict[str, list] = defaultdict(list)
+    for tid, seq, stop, arr, dep, pickup, drop in table(z, "stop_times.txt", cols):
+        if tid not in incoming:
+            continue
+        flags = (FLAG_NO_BOARD if pickup == "1" else 0) | (FLAG_NO_ALIGHT if drop == "1" else 0) | (
+            FLAG_REQUEST if "3" in (pickup, drop) else 0)
+        times[tid].append((int(seq), stop, secs(arr), secs(dep), flags, 0.0))
+    stops = {r["stop_id"]: r for r in rows(z, "stops.txt")}
+    # Zastávkou je celá stanice; nástupiště se pamatuje u každého zastavení zvlášť,
+    # jinak by každá změna nástupiště znamenala samostatnou trasu.
+    for list_ in times.values():
+        for n, x in enumerate(list_):
+            s = stops[x[1]]
+            parent = s.get("parent_station") or x[1]
+            list_[n] = (x[0], sys.intern("vl:" + parent), x[2], x[3], x[4], 0.0, sys.intern(s.get("platform_code", "")))
+    czech = {tid for tid, list_ in times.items() if any(x[1].startswith("vl:czptt:stop:CZ:") for x in list_)}
+    numbers = {train_number(incoming[tid].get("trip_short_name", "")) for tid in czech} - {""}
+
+    # Vlaky PID: jméno linky podle čísla vlaku a zastávky kvůli pásmům a přestupům.
+    rail = {rid for rid, r in routes_raw.items() if r["route_type"] == "2"}
+    pid_line: dict[str, dict] = {}
+    for tid, t in trips.items():
+        if t[0] in rail:
+            pid_line.setdefault(train_number(t[3]), routes_raw[t[0]])
+    grid: dict[tuple, list] = defaultdict(list)
+    for tid, list_ in by_trip.items():
+        if tid not in trips or trips[tid][0] not in rail:
+            continue
+        for x in list_:
+            s = stops_by_id[x[1]]
+            lat, lon = float(s["stop_lat"]), float(s["stop_lon"])
+            grid[(int(lat / 0.005), int(lon / 0.005))].append((lat, lon, s))
+    for tid in [t for t, v in trips.items() if v[0] in rail and train_number(v[3]) in numbers]:
+        del trips[tid]
+        by_trip.pop(tid, None)
+
+    used = {x[1] for tid in czech for x in times[tid]}
+    for number, sid in enumerate(sorted(used)):
+        s = stops[sid[3:]]
+        lat, lon = float(s["stop_lat"]), float(s["stop_lon"])
+        pid = nearby_stop(grid, lat, lon, 350)
+        node = (pid or {}).get("asw_node_id") or str(20_000_000 + number)
+        stops_by_id[sid] = {"stop_name": s["stop_name"], "stop_lat": s["stop_lat"], "stop_lon": s["stop_lon"],
+                            "platform_code": "", "zone_id": (pid or {}).get("zone_id", ""),
+                            "wheelchair_boarding": s.get("wheelchair_boarding", ""), "asw_node_id": node}
+
+    for tid in czech:
+        t = incoming[tid]
+        route = routes[t["route_id"]]
+        short = t.get("trip_short_name", "") or route.get("route_short_name", "")
+        known = pid_line.get(train_number(short))
+        bus = route.get("route_type") == "714" or "(NAD)" in route.get("route_short_name", "")
+        operator = next((o for o in OPERATORS if o.lower() in agencies.get(route.get("agency_id", ""), "").lower()), "")
+        name = known["route_short_name"] if known and not bus else (short.split()[0] if short else "Vlak")
+        # „RJ“ od RegioJetu a „rj“ (railjet) Českých drah by se pletly.
+        if not known and not bus and operator in ("RegioJet", "Leo Express"):
+            name = operator.replace(" Express", "")
+        rid = f"vl:{'n' if bus else 't'}:{name}"
+        if rid not in routes_raw:
+            look = known or route
+            routes_raw[rid] = {"route_short_name": name, "route_type": "3" if bus else "2",
+                               "route_color": look.get("route_color", "") or "1b4f9c",
+                               "route_text_color": look.get("route_text_color", "") or "ffffff",
+                               "is_substitute_transport": "1" if bus else "0"}
+        trips["vl:" + tid] = (rid, masks[t["service_id"]], tidy(t.get("trip_headsign", "")), f"{short}, {operator}" if operator else short, "",
+                              t.get("wheelchair_accessible", "") or "0")
+        by_trip["vl:" + tid] = times[tid]
+    return len(czech)
+
+
+def city_stop_name(name: str) -> str:
+    """„Pardubice,Slovany,točna“ -> „Slovany, točna“; „17.listopadu“ -> „17. listopadu“."""
+    parts = [p.strip() for p in (name or "").split(",")]
+    parts = [p for p in parts if p and p != "Pardubice"]
+    return re.sub(r"\.(?=[^\W\d])", ". ", ", ".join(parts)) or name
+
+
+def add_city(z, days, trips, by_trip, routes_raw, stops_by_id) -> int:
+    """Přilije pardubickou MHD: jen jízdní řád, živé polohy dopravce nezveřejňuje."""
+    masks = service_masks(z, days)
+    routes = {r["route_id"]: r for r in rows(z, "routes.txt")
+              if r.get("agency_id") == CITY_AGENCY and r.get("route_short_name") not in CITY_SKIP}
+    incoming = {r["trip_id"]: r for r in rows(z, "trips.txt")
+                if r["route_id"] in routes and masks.get(r["service_id"], 0)}
+    cols = ("trip_id", "stop_sequence", "stop_id", "arrival_time", "departure_time", "pickup_type", "drop_off_type")
+    times: dict[str, list] = defaultdict(list)
+    for tid, seq, stop, arr, dep, pickup, drop in table(z, "stop_times.txt", cols):
+        if tid not in incoming:
+            continue
+        flags = (FLAG_NO_BOARD if pickup == "1" else 0) | (FLAG_NO_ALIGHT if drop == "1" else 0) | (
+            FLAG_REQUEST if "3" in (pickup, drop) else 0)
+        times[tid].append((int(seq), sys.intern("pu:" + stop), secs(arr), secs(dep), flags, 0.0))
+    used = {x[1] for list_ in times.values() for x in list_}
+    stops = {"pu:" + r["stop_id"]: r for r in rows(z, "stops.txt") if "pu:" + r["stop_id"] in used}
+    nodes: dict[str, int] = {}
+    for sid in sorted(used):
+        s = stops[sid]
+        name = city_stop_name(s["stop_name"])
+        stops_by_id[sid] = {"stop_name": name, "stop_lat": s["stop_lat"], "stop_lon": s["stop_lon"],
+                            "platform_code": s.get("platform_code", ""), "zone_id": "",
+                            "wheelchair_boarding": s.get("wheelchair_boarding", ""),
+                            "asw_node_id": str(30_000_000 + nodes.setdefault(name, len(nodes)))}
+    for tid, list_ in times.items():
+        t = incoming[tid]
+        route = routes[t["route_id"]]
+        rid = "pu:" + t["route_id"]
+        if rid not in routes_raw:
+            routes_raw[rid] = {"route_short_name": route["route_short_name"],
+                               "route_type": "11" if route.get("route_type") == "800" else "3",
+                               "route_color": route.get("route_color", ""),
+                               "route_text_color": route.get("route_text_color", ""),
+                               "is_substitute_transport": "0"}
+        trips["pu:" + tid] = (rid, masks[t["service_id"]], city_stop_name(t.get("trip_headsign", "")), "", "",
+                              t.get("wheelchair_accessible", "") or "0")
+        by_trip["pu:" + tid] = list_
+    return len(times)
+
+
 def interpolate(times):
     """Doplní chybějící časy (GTFS je dovoluje) lineárně mezi známými."""
     n = len(times)
@@ -364,7 +524,11 @@ def build_patterns(trips, by_trip):
             profile.append(a - prev)
             profile.append(d - a)
             prev = d
-        p["trips"].append((start, tuple(profile), mask, headsign, short, wheelchair == "2"))
+        train = len(stops[0]) > 6
+        platforms = tuple(s[6] for s in stops) if train else ()
+        # Pořadová čísla zastavení potřebují živá data vlaků.
+        sequences = tuple(s[0] for s in stops) if train else ()
+        p["trips"].append((start, tuple(profile), mask, headsign, short, wheelchair == "2", platforms, sequences))
         p["shapes"][shape] += 1
         p["headsigns"][headsign] += 1
 
@@ -590,6 +754,12 @@ def build_metro(z, stops_by_id):
                     entry["lat"], entry["lng"] = c
                 if free:
                     entry["stepFree"] = {"car": free[1], "sec": int(free[0]), "steps": steps_to(free[2], ex)}
+                # Cesta dovnitř: od východu na nástupiště, s cedulemi ve směru chůze.
+                dist_in, prev_in = dijkstra(ex)
+                reach = [(dist_in[a["id"]], a["id"]) for a in track["areas"] if a["id"] in dist_in]
+                if reach:
+                    sec_in, area = min(reach)
+                    entry["in"] = {"sec": int(sec_in), "steps": steps_to(prev_in, area)}
                 exits.append(entry)
             exits.sort(key=lambda x: x["car"])
             if exits:
@@ -719,7 +889,8 @@ def nearest_index(dists: list[float], value: float, start: int) -> int:
 # --------------------------------------------------------------------------- #
 
 def build(zip_path: str, out_dir: str, water_path: str | None, feed_modified: str, today: dt.date,
-          sanity: bool = True) -> None:
+          sanity: bool = True, trains_path: str | None = None, trains_modified: str = "",
+          city_path: str | None = None, city_modified: str = "") -> None:
     started = time.time()
     z = zipfile.ZipFile(zip_path)
     info = next(rows(z, "feed_info.txt"), {})
@@ -739,6 +910,23 @@ def build(zip_path: str, out_dir: str, water_path: str | None, feed_modified: st
     log(f"spoje v okně: {len(trips)}")
     by_trip = read_stop_times(z, trips)
     log(f"jízdní řády načteny ({len(by_trip)} spojů)")
+    extra = []
+    if trains_path:
+        try:
+            with zipfile.ZipFile(trains_path) as tz:
+                count = add_trains(tz, days, trips, by_trip, routes_raw, stops_by_id)
+            extra.append("vlaky")
+            log(f"vlaky po republice: {count} spojů")
+        except (KeyError, OSError, zipfile.BadZipFile) as e:
+            log(f"vlaky se nepovedlo přidat, zůstávají jen vlaky PID: {e!r}")
+    if city_path:
+        try:
+            with zipfile.ZipFile(city_path) as cz:
+                count = add_city(cz, days, trips, by_trip, routes_raw, stops_by_id)
+            extra.append("pardubice")
+            log(f"Pardubice: {count} spojů")
+        except (KeyError, OSError, zipfile.BadZipFile) as e:
+            log(f"pardubickou MHD se nepovedlo přidat: {e!r}")
     lanes, skipped = build_patterns(trips, by_trip)
     del by_trip
     log(f"tras (vzorů): {len(lanes)}, přeskočené spoje: {skipped}")
@@ -802,9 +990,13 @@ def build(zip_path: str, out_dir: str, water_path: str | None, feed_modified: st
         profiles: list[tuple] = []
         profile_index: dict[tuple, int] = {}
         starts, prof, svc = [], [], []
-        other_heads, short_names, no_wc = {}, {}, []
+        other_heads, short_names, no_wc, platform_codes, sequence_codes = {}, {}, [], {}, {}
         prev_start = 0
-        for n, (start, profile, mask, head, short, wheel_no) in enumerate(p["trips"]):
+        for n, (start, profile, mask, head, short, wheel_no, platforms, sequences) in enumerate(p["trips"]):
+            if sequences and sequences != tuple(range(1, len(sequences) + 1)):
+                sequence_codes[n] = ",".join(map(str, sequences))
+            if any(platforms):
+                platform_codes[n] = ";".join(platforms)
             k = profile_index.get(profile)
             if k is None:
                 k = profile_index[profile] = len(profiles)
@@ -836,6 +1028,10 @@ def build(zip_path: str, out_dir: str, water_path: str | None, feed_modified: st
             entry["sn"] = short_names
         if no_wc:
             entry["nw"] = no_wc
+        if platform_codes:
+            entry["pf"] = platform_codes
+        if sequence_codes:
+            entry["sq"] = sequence_codes
         patterns_out.append(entry)
 
     # --- jízdné --------------------------------------------------------------
@@ -927,6 +1123,9 @@ def build(zip_path: str, out_dir: str, water_path: str | None, feed_modified: st
         "version": version,
         "built": dt.datetime.now(TZ).isoformat(timespec="seconds"),
         "feedModified": feed_modified,
+        "trainsModified": trains_modified,
+        "cityModified": city_modified,
+        "extra": extra,
         "feedStart": feed_start.isoformat(),
         "feedEnd": feed_end.isoformat(),
         "firstDay": days[0].isoformat(),
@@ -998,23 +1197,38 @@ def main() -> None:
     ap.add_argument("--cache", help="kam ukládat stažený feed (výchozí: <out>/../cache)")
     ap.add_argument("--water", help="water.json s břehy Vltavy a Berounky")
     ap.add_argument("--today", help="YYYY-MM-DD (testy)")
+    ap.add_argument("--trains", help="hotový GTFS vlaků (jinak se stáhne)")
+    ap.add_argument("--city", help="hotový GTFS Pardubic (jinak se stáhne)")
+    ap.add_argument("--no-extra", action="store_true", help="jen PID, bez dalších sítí")
     args = ap.parse_args()
     today = dt.date.fromisoformat(args.today) if args.today else dt.datetime.now(TZ).date()
+    cache = args.cache or os.path.join(os.path.dirname(os.path.abspath(args.out)), "cache")
+    extras = {"trains": (args.trains, ""), "city": (args.city, "")}
+    for key, url, name in (("trains", TRAINS_URL, "vlaky.zip"), ("city", CITY_URL, "pardubice.zip")):
+        if extras[key][0] or args.no_extra or args.zip:
+            continue
+        try:
+            extras[key] = download_feed(cache, url, name)
+        except SystemExit as e:
+            log(f"{name} se nestáhl: {e}")
+    (trains, trains_modified), (city, city_modified) = extras["trains"], extras["city"]
     if args.zip:
         zip_path, modified = args.zip, email.utils.formatdate(os.path.getmtime(args.zip), usegmt=True)
     else:
-        cache = args.cache or os.path.join(os.path.dirname(os.path.abspath(args.out)), "cache")
         zip_path, modified = download_feed(cache)
         meta_path = os.path.join(args.out, "meta.json")
         if os.path.exists(meta_path):
             with open(meta_path, encoding="utf-8") as f:
                 old = json.load(f)
             if (old.get("feedModified") == modified and old.get("format") == FORMAT
+                    and old.get("trainsModified", "") == trains_modified
+                    and old.get("cityModified", "") == city_modified
                     and old.get("builder") == builder_id()
                     and old.get("firstDay") == (today - dt.timedelta(days=1)).isoformat()):
                 log("nic nového, data zůstávají")
                 return
-    build(zip_path, args.out, args.water, modified, today)
+    build(zip_path, args.out, args.water, modified, today, trains_path=trains, trains_modified=trains_modified,
+          city_path=city, city_modified=city_modified)
 
 
 if __name__ == "__main__":

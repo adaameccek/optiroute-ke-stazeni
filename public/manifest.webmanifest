@@ -1,7 +1,7 @@
 {
-  "name": "OptiRoute, spojení po Praze",
+  "name": "OptiRoute",
   "short_name": "OptiRoute",
-  "description": "Spojení po Praze a okolí podle skutečného jízdního řádu PID.",
+  "description": "Spojení po Praze a Pardubicích a vlakem po celé republice.",
   "lang": "cs",
   "start_url": "./",
   "scope": "./",

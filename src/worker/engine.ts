@@ -2,16 +2,16 @@
  * Jádro workeru bez `self`, aby šlo pouštět i v testech: drží jízdní řád
  * a odpovídá na dotazy z protokolu.
  */
-import { buildLive, type BoardRow, type LiveIndex, type VehicleRow } from '../core/livetrips';
+import { buildLive, type BoardRow, type LiveIndex, type TrainRow, type VehicleRow } from '../core/livetrips';
 import { latestDepartures, type Access, type SearchOptions } from '../core/raptor';
 import { MAX_RIDES, daysFor, plan } from '../core/search';
 import { backupFrom, stepJourneys, stepsOf, walkMeters } from '../core/steps';
 import { buildStopPlaces } from '../core/stopsearch';
 import { decodeTimetable, type Timetable, type TimetableJson } from '../core/timetable';
-import { toView } from '../core/view';
+import { joinViews, toView, walkView, type JourneyView, type PlaceRef } from '../core/view';
 import { DETOUR, accessStops } from '../core/walking';
 import { pesiKm, water, type WaterData } from '../core/water';
-import type { DataMeta, NearbyStop, WorkerApi, WorkerType } from './protocol';
+import type { DataMeta, NearbyStop, PlanRequest, WorkerApi, WorkerType } from './protocol';
 
 /** Starší zpoždění už o dnešku nic neříkají (ms). */
 const LIVE_MAX_AGE_MS = 5 * 60_000;
@@ -23,6 +23,7 @@ export class Engine {
   private meta: DataMeta | null = null;
   private readonly water: WaterData | null;
   private vehicles: VehicleRow[] = [];
+  private trains: TrainRow[] = [];
   private boards = new Map<string, BoardRow>();
   private liveIndex: LiveIndex | null = null;
   private liveAt = 0;
@@ -68,6 +69,7 @@ export class Engine {
   async plan(req: WorkerApi['plan']['req']): Promise<WorkerApi['plan']['res']> {
     const tt = this.timetable();
     if (!daysFor(tt, req.time).length) return { journeys: [], outOfRange: true };
+    if (req.via) return { journeys: this.planVia(req, req.via), outOfRange: false };
     const journeys = plan(tt, {
       access: req.access,
       egress: req.egress,
@@ -82,13 +84,60 @@ export class Engine {
     return { journeys: journeys.map((j) => toView(tt, j, req.from, req.to)), outOfRange: false };
   }
 
+  /** Přes mezizastávku: dvě hledání za sebou, každé i s variantou celé pěšky. */
+  private planVia(req: PlanRequest, via: NonNullable<PlanRequest['via']>): JourneyView[] {
+    const tt = this.timetable();
+    const half = (from: PlaceRef, to: PlaceRef, access: Access[], egress: Access[], time: number, mode: 'dep' | 'arr', count: number): JourneyView[] => {
+      const found = plan(tt, {
+        access,
+        egress,
+        time,
+        mode,
+        count,
+        slackSec: req.settings.slackSec,
+        banned: req.settings.banned,
+        wheelchair: req.settings.wheelchair,
+        live: this.overlay(req.live),
+      }).map((j) => toView(tt, j, from, to));
+      const meters = Math.round(pesiKm(from, to, this.water) * 1000 * DETOUR);
+      if (meters <= req.settings.maxMeters) {
+        const sec = Math.round(meters / req.settings.speed);
+        found.push(walkView(from, to, mode === 'dep' ? time : time - sec, sec, meters));
+      }
+      return found;
+    };
+    const join = (a: JourneyView, b: JourneyView): JourneyView => joinViews(a, b, via.place, via.staySec, tt.fares);
+    let out: JourneyView[];
+    if (req.mode === 'dep') {
+      out = half(req.from, via.place, req.access, via.near, req.time, 'dep', req.count).flatMap((a) => {
+        const second = half(via.place, req.to, via.near, req.egress, a.arrive + via.staySec, 'dep', 2);
+        const b = second.sort((x, y) => x.arrive - y.arrive || y.depart - x.depart)[0];
+        return b ? [join(a, b)] : [];
+      });
+    } else {
+      out = half(via.place, req.to, via.near, req.egress, req.time, 'arr', req.count).flatMap((b) => {
+        const first = half(req.from, via.place, req.access, via.near, b.depart - via.staySec, 'arr', 2);
+        const a = first.sort((x, y) => y.depart - x.depart || x.arrive - y.arrive)[0];
+        return a ? [join(a, b)] : [];
+      });
+    }
+    // Zbytečné jsou cesty, které vyjíždějí dřív a dorazí stejně nebo později než jiná.
+    const worse = (x: JourneyView): boolean =>
+      out.some((y) => y !== x && y.depart >= x.depart && y.arrive <= x.arrive && (y.depart > x.depart || y.arrive < x.arrive || y.rides < x.rides));
+    const seen = new Set<string>();
+    return out
+      .filter((x) => !worse(x) && !seen.has(`${Math.round(x.depart)}-${Math.round(x.arrive)}`) && !!seen.add(`${Math.round(x.depart)}-${Math.round(x.arrive)}`))
+      .slice(0, req.count);
+  }
+
   async live(req: WorkerApi['live']['req']): Promise<WorkerApi['live']['res']> {
     const tt = this.timetable();
     if (req.vehicles) this.vehicles = req.vehicles;
+    if (req.trains) this.trains = req.trains;
     const oldest = Date.now() / 1000 - 3 * 3600;
     for (const [key, row] of this.boards) if (row.scheduled < oldest) this.boards.delete(key);
     for (const row of req.boards) this.boards.set(`${row.stopId}|${row.line}|${row.scheduled}`, row);
-    this.liveIndex = buildLive(tt, this.vehicles, [...this.boards.values()]);
+    this.liveIndex = buildLive(tt, this.vehicles, [...this.boards.values()], this.trains);
     this.liveAt = Date.now();
     return [...this.liveIndex.trips];
   }

@@ -1,11 +1,14 @@
-# OptiRoute: spojení po Praze
+# OptiRoute: spojení po Praze, Pardubicích a vlakem po celé republice
 
-Jak se co nejrychleji a s co nejmenším čekáním dostat z A do B po Praze a okolí, pěšky
-a MHD, podle skutečného jízdního řádu PID.
+Jak se co nejdřív dostat z A do B pěšky, MHD a vlakem, podle skutečných jízdních řádů
+(PID, vlaky CIS, pardubická MHD).
 
 - kdy vyrazit (teď, v daný čas, nebo abych byl do kdy v cíli),
 - proužek cesty u každého spojení, všechny na společné časové ose,
 - do kterého vozu metra nastoupit a kudy ven,
+- „Kudy jít“: kterým vchodem do metra a ulicí slovy, kde zahnout,
+- nástupiště a stanoviště, mezizastávka se zdržením, vlastní rychlost chůze,
+- vlaky po celé republice se živým zpožděním a polohou, u RegioJetu volná místa,
 - kam od cíle zpátky nejlíp dojít na zastávku,
 - pro srovnání, za jak dlouho by to bylo pěšky, na kole nebo autem,
 - hledání počítá s živým zpožděním a zrušenými spoji, varuje na přestup, ukazuje mimořádnosti
@@ -15,7 +18,8 @@ a MHD, podle skutečného jízdního řádu PID.
   pokud tím dorazíte nejvýš o zvolený počet minut později, a řekne, co jede, kdyby navržený
   spoj ujel. Kroky jsou odhad z délky chůze, appka je neměří.
 
-Všechny druhy PID: metro, tramvaje, autobusy, trolejbusy, vlaky, přívozy a lanovka.
+Všechny druhy PID (metro, tramvaje, autobusy, trolejbusy, přívozy, lanovka), vlaky všech
+dopravců a pardubická MHD (ta jen podle řádu, bez živých poloh).
 Hledá se přímo v prohlížeči (RAPTOR ve web workeru), žádný vlastní server na hledání není.
 
 ## Spuštění
@@ -28,20 +32,23 @@ npm run build:data
 npm run dev
 ```
 
-`build:data` stáhne oficiální jízdní řád PID (asi 48 MB) a sestaví z něj data na 14 dní do
-`public/data`. Jízdní řád se mění denně, takže ho pro ostrý provoz spouštějte pravidelně
+`build:data` stáhne jízdní řád PID (asi 48 MB), vlaky a pardubickou MHD z
+[Oběhů](https://obehy.cz) a sestaví z nich data na 14 dní do `public/data`. Jízdní řád se mění denně, takže ho pro ostrý provoz spouštějte pravidelně
 (cron, plánovač úloh) a výstup nasaďte s webem nebo ho servírujte na adrese `/data/`.
 
 `npm run build` udělá hotový web do `dist/`, `npm test` pustí testy.
 
 ## Živá data
 
-Funkce ve složce `api/` běží na Vercelu (Edge). V místním vývoji se nespouštějí, appka pak
-ukazuje jen jízdní řád.
+Funkce ve složce `api/` běží na Vercelu (Edge). V místním vývoji se spouští jen ty bez klíče
+(vlaky a volná místa).
 
 - `api/golemio.js`: zpoždění, zrušené spoje a polohy vozů. Potřebuje vlastní bezplatný klíč
   z [api.golemio.cz](https://api.golemio.cz) v proměnné prostředí `GOLEMIO_API_KEY`.
 - `api/provoz.js`: mimořádnosti a výluky z veřejných RSS kanálů pid.cz, bez klíče.
+- `api/vlaky.js`: zpoždění a polohy vlaků z otevřeného GTFS-Realtime (Oběhy), bez klíče.
+- `api/mista.js`: volná místa z veřejného rozhraní RegioJetu, jen na vyžádání. Než ho nasadíte,
+  ověřte si, že vám to RegioJet dovolí.
 
 ## Co neumí
 
@@ -50,9 +57,11 @@ ukazuje jen jízdní řád.
 - Skutečné pěší vzdálenosti a kreslení chůze závisí na veřejném serveru OSRM; když neodpovídá,
   appka počítá s vlastním odhadem.
 - Mimořádnosti vede PID po linkách, takže nejde poznat, jestli se týkají použitého úseku.
-- Jen PID, tedy Praha a Střední Čechy. Doba autem je bez dopravní situace.
+- MHD jen v Praze, Středních Čechách a Pardubicích. Volná místa jiných dopravců než RegioJet
+  nejsou zveřejněná. Doba autem je bez dopravní situace.
 
 ## Zdroje dat
 
-PID (CC BY 4.0), Golemio, pid.cz, OpenStreetMap (ODbL), trasy OSRM, adresy Photon,
+PID (CC BY 4.0), Golemio, pid.cz, vlaky z CIS jízdních řádů (CC0) a Pardubice (CC BY 4.0) přes
+Oběhy, RegioJet, OpenStreetMap (ODbL), trasy OSRM, adresy Photon,
 ikony Lucide (ISC), písmo Schibsted Grotesk (OFL).

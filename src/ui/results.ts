@@ -4,7 +4,9 @@
  */
 import {
   carPoint,
+  exitName,
   matchLandmark,
+  metroEntrance,
   metroHint,
   positionLabel,
   stepText,
@@ -20,7 +22,8 @@ import type { LatLng } from '../core/types';
 import type { JourneyView, LegView, RideView, WalkView } from '../core/view';
 import { alertsFor, type Alert, type JourneyAlert } from '../data/alerts';
 import { loadStationSchema } from '../data/extras';
-import { approachOf, expected, riskyTransfers, statusOf, type Live } from '../data/live';
+import { approachOf, expected, fetchSeats, riskyTransfers, statusOf, type Live, type Seats } from '../data/live';
+import { route } from '../data/osrm';
 import type { NearbyStop } from '../worker/protocol';
 import { el } from './dom';
 import { clock, countdown, dayLabel, distance, duration, plural } from './format';
@@ -188,7 +191,7 @@ export function journeyCard(j: JourneyView, ctx: ResultsContext): HTMLElement {
           { className: 'row from' },
           el('span', { className: 'countdown', 'data-depart': String(j.depart) }, countdown(j.depart, ctx.now)),
           el('span', { className: 'from-stop' }, `${clock(expected(ctx.live, first).dep)} z ${first.stops[0].name}`),
-          first.stops[0].platform ? el('span', { className: 'platform' }, first.stops[0].platform) : null,
+          first.stops[0].platform ? el('span', { className: 'platform', title: `${bay(first.vehicle)} ${first.stops[0].platform}` }, first.stops[0].platform) : null,
           liveBadge(ctx, first),
         )
       : null,
@@ -197,7 +200,7 @@ export function journeyCard(j: JourneyView, ctx: ResultsContext): HTMLElement {
     el(
       'span',
       { className: 'row foot' },
-      el('span', { className: 'tags' }, [...(j.step ? [] : j.tags), ctx.steps ? `≈ ${stepsOf(viewWalkMeters(j)).toLocaleString('cs-CZ')} kroků` : ''].filter(Boolean).join(' · ')),
+      el('span', { className: 'tags' }, [...(j.step ? [] : j.tags), j.via ? `přes ${j.via.name}` : '', walkSummary(j, ctx.steps)].filter(Boolean).join(' · ')),
       el('span', { className: 'fare' }, [transfers, j.fare ?? ''].filter(Boolean).join(' · ')),
     ),
     cardWarning(j, ctx, alerts),
@@ -264,13 +267,68 @@ const stopLine = (time: number, name: string, platform?: string): HTMLElement =>
     platform ? el('span', { className: 'platform' }, platform) : null,
   );
 
-function walkRow(j: JourneyView, leg: WalkView, i: number, risky: boolean): HTMLElement | null {
+/** Kolik se u spojení nachodí. */
+function walkSummary(j: JourneyView, steps: boolean): string {
+  const meters = viewWalkMeters(j);
+  if (meters < 50) return '';
+  return steps ? `pěšky ${distance(meters)}, ≈ ${stepsOf(meters).toLocaleString('cs-CZ')} kroků` : `pěšky ${distance(meters)}`;
+}
+
+/** Jak se říká místu, kde vozidlo staví. */
+const bay = (vehicle: RideView['vehicle']): string => (vehicle === 'tram' || vehicle === 'bus' || vehicle === 'trolleybus' ? 'stanoviště' : 'nástupiště');
+
+/** Popis cesty po ulici; stahuje se až po rozbalení. */
+function streetSteps(from: LatLng, to: LatLng): HTMLElement {
+  const box = el('div', { className: 'street' }, el('p', { className: 'muted' }, 'Načítám popis cesty…'));
+  void route('foot', from, to).then((r) => {
+    const list = r?.directions ?? [];
+    box.replaceChildren(
+      list.length
+        ? el('ol', {}, ...list.map((d) => el('li', {}, d.text, d.meters >= 5 ? el('small', {}, ` ${distance(d.meters)}`) : null)))
+        : el('p', { className: 'muted' }, r ? 'Je to jen pár kroků.' : 'Popis se teď nepovedlo načíst, zkus to za chvíli.'),
+    );
+  });
+  return box;
+}
+
+/**
+ * „Kudy jít“: ulicí slovy a u metra navíc kterým vchodem dovnitř, respektive
+ * kterým výstupem ven.
+ */
+function wayGuide(j: JourneyView, leg: WalkView, i: number, ctx: ResultsContext): HTMLElement | null {
+  const next = j.legs[i + 1];
+  const prev = j.legs[i - 1];
+  const toMetro = next?.kind === 'ride' && next.vehicle === 'metro';
+  const fromMetro = prev?.kind === 'ride' && prev.vehicle === 'metro';
+  // Přestup v rámci metra popisuje rada u vagónu, z nástupiště se nevychází.
+  if (toMetro && fromMetro) return null;
+  const entrance = toMetro && ctx.metro ? metroEntrance(ctx.metro, next.stops[0].id, leg.from) : null;
+  const hint = fromMetro ? boardingFor(j, ctx.metro, ctx.wheelchair).get(i - 1)?.hint : undefined;
+  const from = hint?.exitAt ?? leg.from;
+  const to = entrance ? { lat: entrance.lat!, lng: entrance.lng! } : leg.to;
+  if (!entrance && !hint && (leg.meters ?? 0) < 100) return null;
+
+  const body = el('div', {});
+  const details = el('details', { id: `way-${j.key}-${i}` }, el('summary', {}, 'Kudy jít'), body);
+  details.addEventListener('toggle', () => {
+    if (!details.open || body.childNodes.length) return;
+    if (hint) body.append(el('p', {}, el('b', {}, `Vyjdi výstupem ${hint.exitLabel}.`), ' Pak po ulici:'));
+    body.append(streetSteps(from, to));
+    if (entrance) {
+      body.append(el('p', {}, el('b', {}, `Vejdi vchodem ${exitName(entrance)}.`)));
+      if (entrance.in?.steps.length) body.append(el('ol', {}, ...entrance.in.steps.map((s) => el('li', {}, stepText(s)))));
+    }
+  });
+  return details;
+}
+
+function walkRow(j: JourneyView, leg: WalkView, i: number, risky: boolean, ctx: ResultsContext): HTMLElement | null {
   const sec = leg.arr - leg.dep;
   const next = j.legs[i + 1];
   const prev = j.legs[i - 1];
   const transfer = prev?.kind === 'ride' && next?.kind === 'ride';
   const where = next
-    ? `na ${leg.to.platform ? `nástupiště ${leg.to.platform}, ` : ''}${leg.to.name}`
+    ? `na ${leg.to.platform && next.kind === 'ride' ? `${bay(next.vehicle)} ${leg.to.platform}, ` : ''}${leg.to.name}`
     : `do cíle: ${leg.to.name}`;
   if (sec < 45 && !transfer) return null;
   // U metra je v čase i cesta mezi ulicí a nástupištěm, proto trvá déle než samotné metry.
@@ -288,6 +346,7 @@ function walkRow(j: JourneyView, leg: WalkView, i: number, risky: boolean): HTML
       metro ? el('small', {}, next ? ' (i s cestou na nástupiště)' : ' (i s cestou ze stanice)') : '',
     ),
     risky ? el('p', { className: 'risk' }, 'Kvůli zpoždění tenhle přestup nejspíš nevyjde. Vyber si pozdější spojení.') : null,
+    wayGuide(j, leg, i, ctx),
   );
 }
 
@@ -357,6 +416,56 @@ function surfaceRow(j: JourneyView, ride: RideView, i: number): HTMLElement | nu
     : null;
 }
 
+/** Odpovědi o volných místech přežijí překreslení seznamu; po chvíli zastarají. */
+const seatCache = new Map<string, { at: number; answer: Seats | null }>();
+
+function seatText(seats: Seats | null): string {
+  if (!seats) return 'Volná místa se teď nepovedlo zjistit.';
+  if (!seats.found) return 'Tenhle vlak jsem v prodeji RegioJetu nenašel.';
+  if (!seats.free || !seats.bookable) return 'Místa k prodeji už nejsou.';
+  return `Volných míst: ${seats.free}${seats.priceFrom ? `, od ${seats.priceFrom} Kč` : ''}.`;
+}
+
+/** Volná místa: zjistit jdou jen u RegioJetu, u ostatních to aspoň řekne. */
+function seatRow(ride: RideView): HTMLElement | null {
+  const name = ride.trainName ?? '';
+  if (ride.vehicle !== 'train' || !name) return null;
+  if (!name.includes('RegioJet')) {
+    // U osobáků a rychlíků bez místenek by ta věta jen překážela.
+    return /^(EC|IC|SC|rj|rjx|EN|NJ) |Leo Express/.test(name)
+      ? el('p', { className: 'muted' }, 'Volná místa tenhle dopravce nezveřejňuje.')
+      : null;
+  }
+  const board = ride.stops[0];
+  const alight = ride.stops[ride.stops.length - 1];
+  const scheduled = ride.dep - (ride.delay ?? 0);
+  const key = `${board.name}|${alight.name}|${scheduled}`;
+  const box = el('p', { className: 'seats' });
+  const show = (answer: Seats | null): void => {
+    box.replaceChildren(
+      el('b', {}, seatText(answer)),
+      ' ',
+      el('a', { href: 'https://regiojet.cz/', target: '_blank', rel: 'noopener noreferrer' }, 'Koupit na regiojet.cz'),
+    );
+  };
+  const known = seatCache.get(key);
+  if (known && Date.now() - known.at < 60_000) {
+    show(known.answer);
+    return box;
+  }
+  const button = el('button', { type: 'button', className: 'ghost' }, 'Kolik je volných míst?');
+  button.addEventListener('click', () => {
+    button.disabled = true;
+    button.textContent = 'Zjišťuju…';
+    void fetchSeats(board.name, alight.name, scheduled).then((answer) => {
+      seatCache.set(key, { at: Date.now(), answer });
+      show(answer);
+    });
+  });
+  box.append(button);
+  return box;
+}
+
 function rideRow(
   j: JourneyView,
   ride: RideView,
@@ -386,6 +495,11 @@ function rideRow(
       liveBadge(ctx, ride),
     ),
     approachLine(ctx, ride),
+    seatRow(ride),
+    // Pardubický dopravce polohy jiným appkám nedává, má je jen na své mapě.
+    board.id.startsWith('pu:')
+      ? el('p', { className: 'muted' }, 'Jen podle jízdního řádu. Kde autobus je, ukazuje ', el('a', { href: 'https://online.dpmp.cz/', target: '_blank', rel: 'noopener noreferrer' }, 'mapa dopravce'), '.')
+      : null,
     boarding ? hintBlock(j, boarding, ctx, i) : surfaceRow(j, ride, i),
     between.length
       ? el(
@@ -480,8 +594,13 @@ export function journeyDetail(j: JourneyView, ctx: ResultsContext, alerts: Journ
   const start = j.legs[0];
   steps.append(step('end', '', stopLine(j.depart, start.kind === 'walk' ? start.from.name : start.stops[0].name)));
   j.legs.forEach((leg: LegView, i) => {
+    if (j.via && i === j.via.after) {
+      steps.append(
+        step('via', '', el('p', { className: 'stop' }, el('b', {}, `Mezizastávka: ${j.via.name}`)), j.via.staySec ? el('p', { className: 'muted' }, `Zdržíš se ${duration(j.via.staySec)}.`) : null),
+      );
+    }
     if (leg.kind === 'walk') {
-      const row = walkRow(j, leg, i, risky.has(i + 1));
+      const row = walkRow(j, leg, i, risky.has(i + 1), ctx);
       if (row) steps.append(row);
       return;
     }
@@ -505,6 +624,6 @@ export function journeyDetail(j: JourneyView, ctx: ResultsContext, alerts: Journ
       el('button', { type: 'button', className: 'ghost map-button', onclick: ctx.onShowMap }, icon('map', 15), ' Na mapě'),
       el('button', { type: 'button', className: 'ghost', onclick: () => ctx.onShare(j) }, icon('link', 15), ' Sdílet'),
     ),
-    nearbyBlock(j, ctx),
+    j.via ? null : nearbyBlock(j, ctx),
   );
 }

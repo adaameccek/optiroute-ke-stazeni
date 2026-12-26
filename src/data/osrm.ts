@@ -3,6 +3,7 @@
  * (routing.openstreetmap.de, data © OpenStreetMap). Všechno je jen zpřesnění:
  * když služba mlčí, appka počítá s vlastním odhadem.
  */
+import { describeSteps, type Direction, type RawStep } from '../core/directions';
 import { decodePolyline } from '../core/geo';
 import type { LatLng } from '../core/types';
 
@@ -16,6 +17,8 @@ export interface Route {
   meters: number;
   /** Doba podle serveru (s). */
   seconds: number;
+  /** Kudy jít slovy; jen u pěších tras. */
+  directions?: Direction[];
 }
 
 /** Veřejný server dovoluje jeden dotaz za sekundu: dotazy jdou po sobě. */
@@ -42,16 +45,18 @@ export function route(profile: Profile, from: LatLng, to: LatLng): Promise<Route
     hit = (async () => {
       try {
         await turn();
-        const res = await fetch(`${BASE}/${PATH[profile]}/${coord(from)};${coord(to)}?overview=full&geometries=polyline`, {
+        const res = await fetch(`${BASE}/${PATH[profile]}/${coord(from)};${coord(to)}?overview=full&geometries=polyline${profile === 'foot' ? '&steps=true' : ''}`, {
           signal: AbortSignal.timeout(6000),
         });
         if (!res.ok) return null;
         const data = (await res.json()) as {
           code?: string;
-          routes?: Array<{ distance: number; duration: number; geometry: string }>;
+          routes?: Array<{ distance: number; duration: number; geometry: string; legs?: Array<{ steps?: RawStep[] }> }>;
         };
         const r = data.code === 'Ok' ? data.routes?.[0] : undefined;
-        return r ? { geometry: decodePolyline(r.geometry), meters: r.distance, seconds: r.duration } : null;
+        if (!r) return null;
+        const steps = r.legs?.flatMap((l) => l.steps ?? []) ?? [];
+        return { geometry: decodePolyline(r.geometry), meters: r.distance, seconds: r.duration, directions: steps.length ? describeSteps(steps) : undefined };
       } catch {
         return null;
       }

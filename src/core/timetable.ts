@@ -39,6 +39,10 @@ export interface TimetableJson {
     f?: number[];
     hx?: Record<string, number>;
     sn?: Record<string, string>;
+    /** Nástupiště po zastávkách oddělená středníkem (vlaky je mění spoj od spoje). */
+    pf?: Record<string, string>;
+    /** Pořadová čísla zastavení z jízdního řádu (kvůli živým datům vlaků). */
+    sq?: Record<string, string>;
     nw?: number[];
   }>;
   masks: number[];
@@ -97,6 +101,8 @@ export interface Pattern {
   profiles: Int32Array[];
   headsignOf: Map<number, string> | null;
   trainNames: Map<number, string> | null;
+  platformsOf: Map<number, string[]> | null;
+  sequencesOf: Map<number, number[]> | null;
   /** Spoje bez bezbariérového vozu. */
   notAccessible: Set<number> | null;
 }
@@ -206,6 +212,8 @@ export function decodeTimetable(json: TimetableJson): Timetable {
       profiles,
       headsignOf: p.hx ? new Map(Object.entries(p.hx).map(([k, v]) => [Number(k), names[v]])) : null,
       trainNames: p.sn ? new Map(Object.entries(p.sn).map(([k, v]) => [Number(k), v])) : null,
+      platformsOf: p.pf ? new Map(Object.entries(p.pf).map(([k, v]) => [Number(k), v.split(';')])) : null,
+      sequencesOf: p.sq ? new Map(Object.entries(p.sq).map(([k, v]) => [Number(k), v.split(',').map(Number)])) : null,
       notAccessible: p.nw ? new Set(p.nw) : null,
     };
   });

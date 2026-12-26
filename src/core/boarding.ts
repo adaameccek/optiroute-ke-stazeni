@@ -27,6 +27,8 @@ export interface MetroExit {
   lat?: number;
   lng?: number;
   steps?: BoardingStep[];
+  /** Cesta od východu na nástupiště. */
+  in?: { sec: number; steps: BoardingStep[] };
   /** Táž cesta ven bez schodů a eskalátorů; u většiny výstupů chybí, protože nejde. */
   stepFree?: { car: number; sec: number; steps?: BoardingStep[] };
 }
@@ -147,6 +149,9 @@ export interface MetroHintInput {
   stepFree?: boolean;
 }
 
+/** Jak výstup pojmenovat: cedule, a kde v datech chybí nebo je jen pomlčka, jeho označení. */
+export const exitName = (e: MetroExit): string => (/\p{L}/u.test(e.signpost) ? e.signpost : e.exit);
+
 /** Doporučí vůz pro výstup z metra; null, když o nástupišti nic nevíme. */
 export function metroHint(data: MetroData, input: MetroHintInput): MetroHint | null {
   const hit = findTrack(data, input.alightId);
@@ -199,7 +204,7 @@ export function metroHint(data: MetroData, input: MetroHintInput): MetroHint | n
     }
     const variant = stepFree === 'ano' ? exit.stepFree : undefined;
     car = variant ? variant.car : exit.car;
-    exitLabel = exit.signpost || exit.exit;
+    exitLabel = exitName(exit);
     steps = (variant ? variant.steps : exit.steps) ?? [];
     walkSec = variant ? variant.sec : exit.sec;
     if (exit.lat !== undefined && exit.lng !== undefined) exitAt = { lat: exit.lat, lng: exit.lng };
@@ -240,6 +245,21 @@ export function metroHint(data: MetroData, input: MetroHintInput): MetroHint | n
     carAt: area ? { lat: area.lat, lng: area.lng } : undefined,
     exitAt,
   };
+}
+
+/** Vchod do stanice, kterým je to z `from` k nástupišti nejkratší (chůze po ulici plus cesta dolů). */
+export function metroEntrance(data: MetroData, platformId: string, from: LatLng): MetroExit | null {
+  let best: MetroExit | null = null;
+  let bestSec = Infinity;
+  for (const e of findTrack(data, platformId)?.track.exits ?? []) {
+    if (e.lat === undefined || e.lng === undefined) continue;
+    const sec = haversineKm(from, { lat: e.lat, lng: e.lng }) * 1000 + (e.in?.sec ?? e.sec);
+    if (sec < bestSec) {
+      bestSec = sec;
+      best = e;
+    }
+  }
+  return best;
 }
 
 /** Kde na nástupním nástupišti staví daný vůz (marker „nastupte zde“). */

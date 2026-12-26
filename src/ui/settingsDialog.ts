@@ -47,6 +47,19 @@ export function openSettings(prefs: Prefs, onChange: (search: boolean) => void):
     return el('label', { className: 'check' }, box, ...label);
   };
 
+  /** Vlastní rychlost chůze: posuvník v km/h, uložená je v m/s. */
+  const pace = (): HTMLElement => {
+    const kmh = (v: number): string => `${v.toFixed(1).replace('.', ',')} km/h`;
+    const out = el('b', {}, kmh(prefs.speed * 3.6));
+    const range = el('input', { type: 'range', min: '3', max: '7.5', step: '0.1', value: (prefs.speed * 3.6).toFixed(1), 'aria-label': 'Rychlost chůze v km/h' });
+    range.addEventListener('input', () => (out.textContent = kmh(Number(range.value))));
+    range.addEventListener('change', () => {
+      prefs.speed = Number(range.value) / 3.6;
+      onChange(true);
+    });
+    return el('label', { className: 'field pace' }, el('span', {}, 'Chodím ', out), range);
+  };
+
   const dialog = el('dialog', { className: 'settings', 'aria-label': 'Nastavení' });
   dialog.append(
     el(
@@ -55,7 +68,7 @@ export function openSettings(prefs: Prefs, onChange: (search: boolean) => void):
       el('h2', {}, 'Nastavení'),
       el('button', { type: 'button', className: 'icon-button', 'aria-label': 'Zavřít', onclick: () => dialog.close() }, icon('close', 18)),
     ),
-    choice('Chodím', prefs.speed, [[1.0, 'pomalu (3,6 km/h)'], [1.3, 'normálně (4,7 km/h)'], [1.6, 'svižně (5,8 km/h)']], (v) => (prefs.speed = v)),
+    pace(),
     choice('Na zastávku dojdu nejvýš', prefs.maxMeters, [[500, '500 m'], [1000, '1 km'], [1500, '1,5 km'], [2500, '2,5 km']], (v) => (prefs.maxMeters = v)),
     choice('Rezerva na přestup', prefs.slackSec, [[0, 'žádná, dobíhám'], [30, 'půl minuty'], [120, '2 minuty'], [300, '5 minut']], (v) => (prefs.slackSec = v)),
     el(

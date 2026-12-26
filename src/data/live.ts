@@ -3,7 +3,7 @@
  * zpožděním a odjezdové tabule (ty navíc hlásí zrušené spoje). Když služba
  * mlčí, spojení se ukážou jen podle jízdního řádu.
  */
-import { appliedDelay, type BoardRow, type LiveTrip, type VehicleRow } from '../core/livetrips';
+import { appliedDelay, type BoardRow, type LiveTrip, type TrainRow, type VehicleRow } from '../core/livetrips';
 import type { JourneyView, RideView } from '../core/view';
 import type { LatLng } from '../core/types';
 
@@ -90,7 +90,8 @@ export function boardingStops(journeys: JourneyView[], now: number, limit = 8): 
     .flatMap((j) => j.legs.filter((l): l is RideView => l.kind === 'ride'))
     .filter((r) => r.dep > now - 600 && r.dep < now + 3 * 3600)
     .sort((a, b) => a.dep - b.dep);
-  return [...new Set(rides.map((r) => r.stops[0].id))].slice(0, limit);
+  // Tabule má jen pražská integrovaná doprava; přilité sítě mají u zastávek předponu („vl:“).
+  return [...new Set(rides.map((r) => r.stops[0].id).filter((id) => !id.includes(':')))].slice(0, limit);
 }
 
 export async function fetchBoards(stopIds: string[]): Promise<BoardRow[]> {
@@ -123,6 +124,39 @@ export async function fetchVehicles(): Promise<VehicleRow[] | null> {
   }
 }
 
+/** Zpoždění a polohy vlaků po celé republice; null = služba neodpověděla. */
+export async function fetchTrains(): Promise<TrainRow[] | null> {
+  try {
+    const res = await fetch('/api/vlaky', { signal: AbortSignal.timeout(9000) });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { v?: TrainRow[] };
+    return Array.isArray(data.v) ? data.v : null;
+  } catch {
+    return null;
+  }
+}
+
+export interface Seats {
+  found: boolean;
+  free?: number;
+  priceFrom?: number;
+  priceTo?: number;
+  bookable?: boolean;
+}
+
+/** Volná místa ve vlaku RegioJetu; null = služba neodpověděla. */
+export async function fetchSeats(from: string, to: string, at: number): Promise<Seats | null> {
+  try {
+    const res = await fetch(`/api/mista?${new URLSearchParams({ from, to, at: String(at) })}`, { signal: AbortSignal.timeout(12_000) });
+    return res.ok ? ((await res.json()) as Seats) : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Starší poloha už neřekne ani přibližně, kde vůz je (s). */
+const LAST_SEEN_SEC = 15 * 60;
+
 export interface VehiclePosition extends LatLng {
   /** Kdy vůz polohu poslal (epoch s). */
   at: number;
@@ -131,7 +165,7 @@ export interface VehiclePosition extends LatLng {
 /** Poloha vozu, který pojede tuhle jízdu, pokud ji hlásí a není stará. */
 export function positionOf(live: Live, ride: RideView, now: number): VehiclePosition | null {
   const v = live.get(ride.trip);
-  if (v?.lat === undefined || v.lng === undefined || !v.at || now - v.at > 180) return null;
+  if (v?.lat === undefined || v.lng === undefined || !v.at || now - v.at > LAST_SEEN_SEC) return null;
   return { lat: v.lat, lng: v.lng, at: v.at };
 }
 

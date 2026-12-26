@@ -90,6 +90,41 @@ export interface JourneyView {
   /** Jízdné slovy, null u čistě pěší cesty. */
   fare: string | null;
   step?: StepInfo;
+  /** Mezizastávka: kde je, jak dlouho se tam zdržím a za kterými úseky následuje. */
+  via?: { name: string; staySec: number; after: number };
+}
+
+/** Celá část cesty pěšky (když je to k mezizastávce nebo od ní rychlejší než spoj). */
+export function walkView(from: PlaceRef, to: PlaceRef, dep: number, sec: number, meters: number): JourneyView {
+  const end = (p: PlaceRef): WalkEnd => ({ lat: p.lat, lng: p.lng, name: p.name });
+  return {
+    depart: dep,
+    arrive: dep + sec,
+    rides: 0,
+    waitSec: 0,
+    walkSec: sec,
+    key: `walk:${Math.round(dep)}:${Math.round(meters)}`,
+    tags: [],
+    legs: [{ kind: 'walk', dep, arr: dep + sec, meters, from: end(from), to: end(to) }],
+    fare: null,
+  };
+}
+
+/** Spojí cestu na mezizastávku s cestou z ní. */
+export function joinViews(a: JourneyView, b: JourneyView, via: PlaceRef, staySec: number, fares: Array<[number, number | null]>): JourneyView {
+  const legs = [...a.legs, ...b.legs];
+  return {
+    depart: a.depart,
+    arrive: b.arrive,
+    rides: a.rides + b.rides,
+    waitSec: a.waitSec + b.waitSec,
+    walkSec: a.walkSec + b.walkSec,
+    key: `${a.key}+${b.key}`,
+    tags: [],
+    legs,
+    fare: fareText(fares, legs),
+    via: { name: via.name, staySec, after: a.legs.length },
+  };
 }
 
 const PRAGUE_ZONES = new Set(['P', '0', 'B']);
@@ -149,7 +184,7 @@ export function toView(tt: Timetable, j: Journey, from: PlaceRef, to: PlaceRef):
         name: s.name,
         lat: s.lat,
         lng: s.lng,
-        platform: s.platform,
+        platform: p.platformsOf?.get(leg.trip)?.[pos] || s.platform,
         zone: s.zone,
         arr: arrivalAt(tt, p, leg.trip, pos, leg.day) + (leg.delay ?? 0),
         dep: departureAt(tt, p, leg.trip, pos, leg.day) + (leg.delay ?? 0),

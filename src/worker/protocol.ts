@@ -1,5 +1,5 @@
 /** Zprávy mezi obrazovkou a výpočetním workerem. */
-import type { BoardRow, LiveTrip, VehicleRow } from '../core/livetrips';
+import type { BoardRow, LiveTrip, TrainRow, VehicleRow } from '../core/livetrips';
 import type { Access } from '../core/raptor';
 import type { StopPlace } from '../core/stopsearch';
 import type { Vehicle } from '../core/timetable';
@@ -44,6 +44,8 @@ export interface PlanRequest {
   count: number;
   /** Započítat živá zpoždění (hledá se přibližně „teď“). */
   live: boolean;
+  /** Mezizastávka: zastávky v jejím okolí a jak dlouho se tam zdržím. */
+  via?: { place: PlaceRef; near: Access[]; staySec: number };
 }
 
 export interface StepsRequest {
@@ -89,7 +91,7 @@ export interface WorkerApi {
   /** `walkMeters` = vlastní odhad celé cesty pěšky (i přes řeku po mostě). */
   steps: { req: StepsRequest; res: { journeys: JourneyView[]; walkMeters: number } };
   /** Nová živá data; vrací, co je o kterém spoji známo (podle klíče spoje). */
-  live: { req: { vehicles: VehicleRow[] | null; boards: BoardRow[] }; res: Array<[string, LiveTrip]> };
+  live: { req: { vehicles: VehicleRow[] | null; boards: BoardRow[]; trains?: TrainRow[] | null }; res: Array<[string, LiveTrip]> };
   nearby: {
     req: { access: Access[]; egress: Access[]; arriveBy: number; settings: SearchSettings; live: boolean };
     res: NearbyStop[];

@@ -18,19 +18,24 @@ export interface Prefs {
   stepsExtraMin: number;
   pinned: PlaceRef[];
   recents: PlaceRef[];
+  /** Verze výchozích hodnot, ať se nové dostanou i k dřív uloženému nastavení. */
+  rev: number;
 }
+
+const REV = 1;
 
 export const DEFAULT_PREFS: Prefs = {
   speed: 1.3,
-  maxMeters: 1000,
+  maxMeters: 2500,
   slackSec: 30,
   wheelchair: false,
   banned: [],
   theme: 'auto',
-  steps: false,
-  stepsExtraMin: 5,
+  steps: true,
+  stepsExtraMin: 0,
   pinned: [],
   recents: [],
+  rev: REV,
 };
 
 const KEY = 'optiroute-v2';
@@ -51,6 +56,14 @@ export function loadPrefs(store: Store = localStorage): Prefs {
     // Poškozené nebo nedostupné úložiště: výchozí hodnoty.
   }
   const num = (v: unknown, def: number): number => (typeof v === 'number' && v > 0 ? v : def);
+  const fresh = raw.rev !== REV;
+  if (fresh) {
+    // Dřívější výchozí kilometr platil za volbu, jen když si ho někdo nechal; teď je cíl
+    // být tam co nejdřív, i pěšky.
+    if (raw.maxMeters === 1000) delete raw.maxMeters;
+    delete raw.steps;
+    delete raw.stepsExtraMin;
+  }
   return {
     speed: num(raw.speed, DEFAULT_PREFS.speed),
     maxMeters: num(raw.maxMeters, DEFAULT_PREFS.maxMeters),
@@ -58,10 +71,11 @@ export function loadPrefs(store: Store = localStorage): Prefs {
     wheelchair: raw.wheelchair === true,
     banned: Array.isArray(raw.banned) ? raw.banned : [],
     theme: raw.theme === 'light' || raw.theme === 'dark' ? raw.theme : 'auto',
-    steps: raw.steps === true,
+    steps: raw.steps ?? DEFAULT_PREFS.steps,
     stepsExtraMin: typeof raw.stepsExtraMin === 'number' && raw.stepsExtraMin >= 0 ? raw.stepsExtraMin : DEFAULT_PREFS.stepsExtraMin,
     pinned: Array.isArray(raw.pinned) ? raw.pinned.filter(isPlace) : [],
     recents: Array.isArray(raw.recents) ? raw.recents.filter(isPlace).slice(0, RECENTS) : [],
+    rev: REV,
   };
 }
 

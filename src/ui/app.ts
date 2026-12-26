@@ -4,7 +4,7 @@
  */
 import type { MetroData, PlatformLandmark } from '../core/boarding';
 import { haversineKm } from '../core/geo';
-import type { BoardRow, LiveTrip, VehicleRow } from '../core/livetrips';
+import type { BoardRow, LiveTrip, TrainRow, VehicleRow } from '../core/livetrips';
 import { sharedAxis } from '../core/ribbon';
 import { tagJourneys } from '../core/search';
 import { STEPS_MAX_WALK_M, stepsOf, viewWalkMeters } from '../core/steps';
@@ -17,7 +17,7 @@ import { fetchAlerts, type Alert } from '../data/alerts';
 import { Planner } from '../data/client';
 import { loadLandmarks, loadMetro, rideGeometry } from '../data/extras';
 import { describePoint } from '../data/geocode';
-import { boardingStops, fetchBoards, fetchVehicles, outdated, positionOf } from '../data/live';
+import { boardingStops, fetchBoards, fetchTrains, fetchVehicles, outdated, positionOf } from '../data/live';
 import { route, walkDistances, type Profile, type Route } from '../data/osrm';
 import { loadPrefs, remember, samePlace, savePrefs, togglePinned } from '../state/prefs';
 import type { AccessCandidate, DataMeta, NearbyStop, PlanResult, SearchSettings } from '../worker/protocol';
@@ -29,6 +29,7 @@ import { createPlaceInput } from './placeInput';
 import { boardingFor, journeyCard, type ResultsContext } from './results';
 import { openSettings } from './settingsDialog';
 
+type End = 'from' | 'via' | 'to';
 type TimeMode = 'now' | 'dep' | 'arr';
 
 const nowSec = (): number => Math.floor(Date.now() / 1000);
@@ -58,6 +59,9 @@ export function startApp(root: HTMLElement): void {
 
   let from: PlaceRef | null = null;
   let to: PlaceRef | null = null;
+  /** Mezizastávka a kolik minut se tam zdržím. */
+  let via: PlaceRef | null = null;
+  let viaStay = 0;
   let mode: TimeMode = 'now';
   let time = nowSec();
 
@@ -118,6 +122,31 @@ export function startApp(root: HTMLElement): void {
     el('button', { type: 'button', 'data-mode': value, 'aria-pressed': 'false', onclick: () => setMode(value) }, label),
   );
   const pinnedRow = el('div', { className: 'pinned' });
+  const viaInput = createPlaceInput({
+    id: 'via', label: 'Přes', placeholder: 'Přes (mezizastávka)',
+    places: () => places, prefs: () => prefs,
+    onPick: (p) => setPlace('via', p),
+    onLocate: () => locate('via'),
+    onTogglePin: (p) => pin(p),
+  });
+  const viaRow = el(
+    'div',
+    { className: 'via-row', hidden: true },
+    viaInput.element,
+    el('button', { type: 'button', className: 'icon-button', 'aria-label': 'Zrušit mezizastávku', title: 'Zrušit mezizastávku', onclick: () => setVia(null) }, icon('close', 15)),
+  );
+  const viaStaySelect = el(
+    'select',
+    { 'aria-label': 'Jak dlouho se na mezizastávce zdržím' },
+    ...[[0, 'bez zdržení'], [5, '5 min'], [10, '10 min'], [20, '20 min'], [30, '30 min'], [60, 'hodinu']].map(([v, text]) => el('option', { value: String(v) }, String(text))),
+  );
+  viaStaySelect.addEventListener('change', () => {
+    viaStay = Number(viaStaySelect.value);
+    void search();
+  });
+  const viaAdd = el('button', { type: 'button', className: 'ghost', onclick: () => { showVia(true); viaInput.focus(); } }, '+ Mezizastávka');
+  const viaStayBox = el('label', { className: 'via-stay', hidden: true }, el('span', {}, 'Tam se zdržím'), viaStaySelect);
+  const viaBar = el('div', { className: 'via-bar' }, viaAdd, viaStayBox);
   const stepsToggle = el('input', { type: 'checkbox', role: 'switch', checked: prefs.steps });
   const stepsExtra = el(
     'select',
@@ -174,9 +203,11 @@ export function startApp(root: HTMLElement): void {
             { className: 'ends' },
             el('span', { className: 'ends-rail', 'aria-hidden': 'true' }),
             fromInput.element,
+            viaRow,
             toInput.element,
             el('button', { type: 'button', className: 'swap', 'aria-label': 'Prohodit odkud a kam', title: 'Prohodit', onclick: swap }, icon('swap', 18)),
           ),
+          viaBar,
           el('div', { className: 'when' }, el('div', { className: 'segmented', role: 'group', 'aria-label': 'Kdy' }, ...modeButtons), whenInput),
           stepsRow,
           pinnedRow,
@@ -202,15 +233,36 @@ export function startApp(root: HTMLElement): void {
     if (show) requestAnimationFrame(() => map.invalidate());
   }
 
-  function setPlace(which: 'from' | 'to', place: PlaceRef): void {
+  const inputOf = (which: End) => (which === 'from' ? fromInput : which === 'to' ? toInput : viaInput);
+  const placeOf = (which: End): PlaceRef | null => (which === 'from' ? from : which === 'to' ? to : via);
+
+  function showVia(show: boolean): void {
+    viaRow.hidden = !show;
+    viaStayBox.hidden = !show;
+    viaAdd.hidden = show;
+  }
+
+  function setVia(place: PlaceRef | null): void {
+    via = place;
+    viaInput.set(place);
+    showVia(!!place);
+    map.setEnds(from, to, true, via);
+    void search();
+  }
+
+  function setPlace(which: End, place: PlaceRef): void {
     if (which === 'from') from = place;
-    else to = place;
-    (which === 'from' ? fromInput : toInput).set(place);
+    else if (which === 'to') to = place;
+    else {
+      via = place;
+      showVia(true);
+    }
+    inputOf(which).set(place);
     if (place.name !== 'Moje poloha') {
       remember(prefs, place);
       savePrefs(prefs);
     }
-    map.setEnds(from, to, true);
+    map.setEnds(from, to, true, via);
     renderPinned();
     void search();
     // Po vyplnění jednoho pole rovnou do druhého.
@@ -221,7 +273,7 @@ export function startApp(root: HTMLElement): void {
     [from, to] = [to, from];
     fromInput.set(from);
     toInput.set(to);
-    map.setEnds(from, to, true);
+    map.setEnds(from, to, true, via);
     void search();
   }
 
@@ -231,23 +283,23 @@ export function startApp(root: HTMLElement): void {
     renderPinned();
   }
 
-  async function pickOnMap(which: 'from' | 'to', at: LatLng): Promise<void> {
+  async function pickOnMap(which: End, at: LatLng): Promise<void> {
     const fallback = { ...at, name: `${at.lat.toFixed(5)}, ${at.lng.toFixed(5)}` };
     setPlace(which, fallback);
     // Na mobilu se ke spojením přepne, až když jsou oba konce.
     if (from && to) showMap(false);
     const name = await describePoint(at);
-    const current = which === 'from' ? from : to;
+    const current = placeOf(which);
     if (name && current && samePlace(current, fallback)) {
       current.name = name;
-      (which === 'from' ? fromInput : toInput).set(current);
+      inputOf(which).set(current);
       remember(prefs, current);
       savePrefs(prefs);
       void search();
     }
   }
 
-  function locate(which: 'from' | 'to'): void {
+  function locate(which: End): void {
     if (!navigator.geolocation) {
       say('Tenhle prohlížeč polohu neumí.');
       return;
@@ -369,16 +421,17 @@ export function startApp(root: HTMLElement): void {
     // Dřívější a pozdější spojení se počítají se stejnou chůzí jako ta zobrazená.
     const [access, egress] = same && walks ? walks : await Promise.all([accessFor(a), accessFor(b)]);
     walks = [access, egress];
-    return planner.call('plan', { from: a, to: b, access, egress, time: at, mode: direction, settings: settingsOf(), count: 5, live: nearNow(at) });
+    const stop = via ? { place: via, near: await accessFor(via), staySec: viaStay * 60 } : undefined;
+    return planner.call('plan', { from: a, to: b, access, egress, time: at, mode: direction, settings: settingsOf(), count: 5, live: nearNow(at), via: stop });
   }
 
   const nearNow = (at: number): boolean => Math.abs(at - nowSec()) < LIVE_HORIZON_SEC;
 
   /** Předá workeru čerstvé polohy vozů a odjezdové tabule. */
-  async function updateLive(vehicles: VehicleRow[] | null, boards: BoardRow[] = []): Promise<void> {
-    if (!meta || (!vehicles && !boards.length)) return;
+  async function updateLive(vehicles: VehicleRow[] | null, boards: BoardRow[] = [], trains: TrainRow[] | null = null): Promise<void> {
+    if (!meta || (!vehicles && !boards.length && !trains)) return;
     try {
-      live = new Map(await planner.call('live', { vehicles, boards }));
+      live = new Map(await planner.call('live', { vehicles, boards, trains }));
     } catch {
       // Bez živých dat se hledá dál podle řádu.
     }
@@ -387,7 +440,10 @@ export function startApp(root: HTMLElement): void {
   async function refreshVehicles(force: boolean): Promise<void> {
     if (!meta || (!force && nowSec() - vehiclesAt < VEHICLES_EVERY_SEC)) return;
     vehiclesAt = nowSec();
+    // Vozy MHD a vlaky zvlášť: pomalejší kanál vlaků nesmí zdržet první výsledek.
+    const trains = fetchTrains().then((rows) => updateLive(null, [], rows));
     await updateLive(await fetchVehicles());
+    await Promise.race([trains, new Promise((done) => setTimeout(done, 1500))]);
   }
 
   /** `recheck` = po hledání ověřit tabulemi a případně jednou přepočítat. */
@@ -422,6 +478,8 @@ export function startApp(root: HTMLElement): void {
     walkEstimate = Infinity;
     renderAll();
     try {
+      // Chůze ke zastávkám se zjišťuje souběžně s polohami vozů, ne až po nich.
+      for (const place of [from, to, via]) if (place) void accessFor(place).catch(() => {});
       // Na polohy vozů se chvilku počká, ať se zpoždění započítá hned napoprvé.
       if (mode === 'now' || nearNow(time)) {
         await Promise.race([refreshVehicles(false), new Promise((done) => setTimeout(done, 2500))]);
@@ -444,7 +502,7 @@ export function startApp(root: HTMLElement): void {
     }
     searching = false;
     renderAll();
-    void findAlternatives(seq);
+    if (!via) void findAlternatives(seq);
     void drawSelected(true);
     void refreshBoards(seq, recheck);
     void findSteps(seq);
@@ -452,7 +510,7 @@ export function startApp(root: HTMLElement): void {
 
   /** Režim „víc kroků“: kam dojít dál, než je nutné, a odkud pak jet. */
   async function findSteps(seq: number): Promise<void> {
-    if (!prefs.steps || !from || !to || !journeys.length) {
+    if (!prefs.steps || !from || !to || via || !journeys.length) {
       stepViews = [];
       stepWindow = null;
       renderResults();
@@ -573,7 +631,7 @@ export function startApp(root: HTMLElement): void {
         if (seq !== searchSeq || !r) return;
         alternatives[p] = r;
         renderAlternatives();
-        if (p === 'foot' && prefs.steps) renderResults();
+        if (p === 'foot') renderResults();
       }),
     );
   }
@@ -694,15 +752,10 @@ export function startApp(root: HTMLElement): void {
         el(
           'div',
           { className: 'intro' },
-          el('p', {}, 'Napiš, odkud a kam. Najdu spojení po Praze a okolí podle skutečného jízdního řádu: kam dojít na zastávku, ať nečekáš, a do kterého vozu metra si stoupnout.'),
+          el('p', {}, 'Napiš, odkud a kam. Najdu spojení po Praze, Pardubicích a vlakem po celé republice: kam dojít na zastávku, ať nečekáš, a do kterého vozu metra si stoupnout.'),
           el('button', { type: 'button', className: 'primary', onclick: () => locate('from') }, icon('locate', 16), ' Začít od mé polohy'),
         ),
       );
-    }
-    const walk = alternatives.foot;
-    const best = journeys.length ? Math.min(...journeys.map((j) => j.arrive - j.depart)) : null;
-    if (walk && best !== null && walk.meters / prefs.speed <= best) {
-      add(`Pěšky to máš nejrychlejší: ${duration(walk.meters / prefs.speed)}.`, 'walk-wins');
     }
   }
 
@@ -716,20 +769,31 @@ export function startApp(root: HTMLElement): void {
     map.showRoute(r.geometry, walking);
   }
 
-  /** Celá cesta pěšky, když se v režimu kroků vejde do povoleného času. */
-  function walkOption(): { route: Route | undefined; meters: number; sec: number; earliest: number } | null {
+  /**
+   * Celá cesta pěšky: vždy, když jsi tak v cíli nejpozději o minutu po spoji, a v režimu
+   * kroků i tehdy, když se vejde do povoleného zdržení.
+   */
+  function walkOption(): { route: Route | undefined; meters: number; sec: number; earliest: number; wins: boolean } | null {
     const route = alternatives.foot;
     const meters = route?.meters ?? walkEstimate;
-    if (!prefs.steps || !stepWindow || !journeys.length || !Number.isFinite(meters)) return null;
+    if (via || !journeys.length || !Number.isFinite(meters)) return null;
     const sec = meters / prefs.speed;
-    const [earliest, deadline] = stepWindow;
-    return earliest + sec > deadline ? null : { route, meters, sec, earliest };
+    if (sec > 3 * 3600) return null;
+    const earliest = mode === 'arr' ? time - sec : mode === 'now' ? nowSec() : time;
+    const wins =
+      mode === 'arr'
+        ? earliest >= Math.max(...journeys.map((j) => j.depart)) - 60
+        : earliest + sec <= Math.min(...journeys.map((j) => j.arrive)) + 60;
+    if (wins) return { route, meters, sec, earliest, wins };
+    if (!prefs.steps || !stepWindow) return null;
+    const [start, deadline] = stepWindow;
+    return start + sec > deadline ? null : { route, meters, sec, earliest: start, wins };
   }
 
   function walkCard(): HTMLElement | null {
     const walk = walkOption();
     if (!walk) return null;
-    const { route, meters, sec, earliest } = walk;
+    const { route, meters, sec, earliest, wins } = walk;
     const later = Math.round((earliest + sec - Math.min(...journeys.map((j) => j.arrive))) / 60);
     return el(
       'article',
@@ -744,7 +808,7 @@ export function startApp(root: HTMLElement): void {
         el(
           'span',
           { className: 'row top' },
-          el('span', { className: 'times' }, el('b', {}, 'Celé pěšky')),
+          el('span', { className: 'times' }, el('b', {}, wins ? 'Pěšky jsi tam nejdřív' : 'Celé pěšky')),
           el('span', { className: 'duration' }, duration(sec)),
         ),
         el(
@@ -769,6 +833,8 @@ export function startApp(root: HTMLElement): void {
       const r = alternatives[profile];
       if (!r) continue;
       const sec = profile === 'foot' ? r.meters / prefs.speed : r.seconds;
+      // Pěšky nebo na kole přes půl republiky nikdo nepůjde; takový údaj jen překáží.
+      if (profile !== 'car' && sec > 3 * 3600) continue;
       alternativesRow.append(
         el(
           'button',
@@ -825,24 +891,24 @@ export function startApp(root: HTMLElement): void {
         icon(above ? 'chevron-up' : 'chevron-down', 15),
         direction === 'earlier' ? ' Dřívější spojení' : ' Pozdější spojení',
       );
+    const walk = walkCard();
+    const wins = walkOption()?.wins === true;
+    if (wins && walk) list.append(walk);
     if (prefs.steps) {
-      const walk = walkCard();
       const found = stepViews ?? [];
-      list.append(
-        el(
-          'section',
-          { className: 'step-results', 'aria-label': 'Víc kroků' },
-          el('h2', {}, 'Víc kroků'),
-          stepViews === null ? el('p', { className: 'muted' }, 'Hledám, kam se dá dojít dál…') : null,
-          ...found.map((j) => journeyCard(j, ctx)),
-          walk,
-          stepViews !== null && !found.length && !walk
-            ? el('p', { className: 'muted' }, 'Teď to nevychází: dál pěšky by tě to zdrželo víc, než máš povoleno. Níž jsou nejrychlejší spojení.')
-            : null,
-        ),
-        el('h2', { className: 'list-title' }, 'Nejrychlejší spojení'),
-      );
-    }
+      const rest = wins ? null : walk;
+      if (stepViews === null) list.append(el('p', { className: 'muted' }, 'Hledám, kde se dá jít víc bez zdržení…'));
+      else if (found.length || rest) {
+        list.append(
+          el('section', { className: 'step-results', 'aria-label': 'Víc kroků' }, el('h2', {}, 'Víc kroků'), ...found.map((j) => journeyCard(j, ctx)), rest),
+          el('h2', { className: 'list-title' }, 'Nejrychlejší spojení'),
+        );
+      } else {
+        list.append(
+          el('p', { className: 'muted' }, prefs.stepsExtraMin ? 'Víc kroků teď nevychází ani s tímhle zdržením.' : 'Víc kroků bez zdržení teď nevychází.'),
+        );
+      }
+    } else if (!wins && walk) list.append(walk);
     // Tlačítko sedí na tom konci seznamu, kam nová spojení přibudou.
     const latestFirst = mode === 'arr';
     list.append(moreButton(latestFirst ? 'later' : 'earlier', true));
@@ -870,7 +936,14 @@ export function startApp(root: HTMLElement): void {
     renderResults();
   }
 
+  /** Appka v telefonu z připnutých míst dělá zkratky po podržení ikony. */
+  function tellPhone(): void {
+    const native = (window as { OptiRouteNative?: { places(json: string): void } }).OptiRouteNative;
+    native?.places(JSON.stringify(prefs.pinned.slice(0, 3).map((p) => ({ name: p.name, hash: `z=poloha&do=${encodePlace(p)}` }))));
+  }
+
   function renderPinned(): void {
+    tellPhone();
     clear(pinnedRow);
     for (const place of prefs.pinned) {
       pinnedRow.append(
@@ -890,11 +963,11 @@ export function startApp(root: HTMLElement): void {
         'p',
         { className: stale ? 'warn' : '' },
         stale ? icon('warning', 14) : '',
-        ` Jízdní řád PID z ${b.day}. ${b.month}. ${b.hour}:${String(b.minute).padStart(2, '0')}, platí do ${dateText(meta.lastDay).replace(/\.$/, '')}.`,
+        ` Jízdní řád z ${b.day}. ${b.month}. ${b.hour}:${String(b.minute).padStart(2, '0')}, platí do ${dateText(meta.lastDay).replace(/\.$/, '')}.`,
         stale ? ' Delší dobu se neobnovil, ověř si spoj i jinde.' : '',
       ),
       alertsFailed ? el('p', { className: 'warn' }, 'Mimořádnosti PID se teď nepodařilo stáhnout.') : '',
-      el('p', {}, 'Data: PID (CC BY 4.0), Golemio, pid.cz, OpenStreetMap. Poloha a hledaná místa zůstávají v prohlížeči; adresy a pěší trasy se ptají služeb OpenStreetMap.'),
+      el('p', {}, 'Data: PID (CC BY 4.0), Golemio, pid.cz; vlaky z CIS jízdních řádů (CC0) a Pardubice (CC BY 4.0) přes Oběhy; OpenStreetMap. Poloha a hledaná místa zůstávají v prohlížeči; adresy a pěší trasy se ptají služeb OpenStreetMap.'),
     );
   }
 
@@ -923,6 +996,7 @@ export function startApp(root: HTMLElement): void {
 
   function linkFor(at?: number): string {
     const parts = [`od=${encodePlace(from!)}`, `do=${encodePlace(to!)}`];
+    if (via) parts.push(`pres=${encodePlace(via)}`, `stoj=${viaStay}`);
     if (at !== undefined) parts.push('rezim=dep', `cas=${at}`);
     else if (mode !== 'now') parts.push(`rezim=${mode}`, `cas=${time}`);
     return `${location.origin}${location.pathname}#${parts.join('&')}`;
@@ -941,6 +1015,11 @@ export function startApp(root: HTMLElement): void {
     );
     const a = decodePlace(params.get('od') ?? null);
     const b = decodePlace(params.get('do') ?? null);
+    via = decodePlace(params.get('pres') ?? null);
+    viaStay = Number(params.get('stoj')) || 0;
+    viaStaySelect.value = String(viaStay);
+    viaInput.set(via);
+    showVia(!!via);
     const rezim = params.get('rezim');
     const cas = Number(params.get('cas'));
     if ((rezim === 'dep' || rezim === 'arr') && cas > 0) {
@@ -955,6 +1034,12 @@ export function startApp(root: HTMLElement): void {
       to = b;
       toInput.set(b);
     }
+    // Zkratka z ikony appky: začátek je tam, kde zrovna stojím.
+    if (params.get('z') === 'poloha') {
+      from = null;
+      fromInput.set(null);
+      locate('from');
+    }
   }
 
   async function share(j: JourneyView): Promise<void> {
@@ -962,7 +1047,9 @@ export function startApp(root: HTMLElement): void {
     const url = linkFor(j.depart - 60);
     const text = `${from!.name} → ${to!.name}, odjezd ${clock(j.depart)}, v cíli ${clock(j.arrive)} ${dayLabel(j.depart, nowSec())}`.trim();
     try {
-      if (navigator.share) await navigator.share({ title: 'OptiRoute', text, url });
+      const native = (window as { OptiRouteNative?: { share(text: string): void } }).OptiRouteNative;
+      if (native) native.share(`${text}\n${url}`);
+      else if (navigator.share) await navigator.share({ title: 'OptiRoute', text, url });
       else {
         await navigator.clipboard.writeText(url);
         say('Odkaz na spojení je zkopírovaný.');
@@ -1011,7 +1098,7 @@ export function startApp(root: HTMLElement): void {
   });
   window.addEventListener('hashchange', () => {
     readHash();
-    map.setEnds(from, to, true);
+    map.setEnds(from, to, true, via);
     void search();
   });
 
@@ -1019,7 +1106,7 @@ export function startApp(root: HTMLElement): void {
   showMap(false);
   renderWhen();
   renderPinned();
-  map.setEnds(from, to, true);
+  map.setEnds(from, to, true, via);
   tick();
   renderAll();
   void loadLandmarks().then((records) => (landmarks = records));

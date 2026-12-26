@@ -3,7 +3,7 @@
  * tabule se najde konkrétní spoj. Z toho vzniká vrstva zpoždění, se kterou
  * počítá přímo hledání.
  */
-import type { Timetable } from './timetable';
+import { arrivalAt, departureAt, type Timetable } from './timetable';
 
 /**
  * Vůz z `/api/golemio?vehicles=1`: linka, odjezd spoje z výchozí, zpoždění (s),
@@ -21,6 +21,16 @@ export interface BoardRow {
   scheduled: number;
   delaySec: number | null;
   canceled: boolean;
+}
+
+/** Očekávané zastavení vlaku: pořadí, kód stanice (nebo ''), příjezd a odjezd (epoch s, 0 = nic). */
+export type TrainStop = [number, string, number, number];
+
+/** Vlak z `/api/vlaky`: číslo, nejbližší zastavení a případně poloha [lat, lng, čas]. */
+export interface TrainRow {
+  number: string;
+  stops: TrainStop[];
+  position?: [number, number, number];
 }
 
 export interface LiveTrip {
@@ -155,6 +165,59 @@ export function matchBoard(tt: Timetable, row: BoardRow): Found | null {
   );
 }
 
+const byNumber = new WeakMap<Timetable, Map<string, Array<[number, number]>>>();
+
+/** Číslo vlaku ze jména spoje: „rj 1009, RegioJet“ → „1009“. */
+export function trainNumber(name: string): string {
+  return name.split(',')[0].match(/\d+/g)?.pop() ?? '';
+}
+
+function tripsByNumber(tt: Timetable): Map<string, Array<[number, number]>> {
+  let index = byNumber.get(tt);
+  if (!index) {
+    index = new Map();
+    for (let pi = 0; pi < tt.patterns.length; pi++) {
+      const p = tt.patterns[pi];
+      if (tt.routes[p.route].vehicle !== 'train' || !p.trainNames) continue;
+      for (const [trip, name] of p.trainNames) {
+        const n = trainNumber(name);
+        const list = index.get(n);
+        if (list) list.push([pi, trip]);
+        else if (n) index.set(n, [[pi, trip]]);
+      }
+    }
+    byNumber.set(tt, index);
+  }
+  return index;
+}
+
+/** Spoj a zpoždění vlaku: porovnává očekávaný čas s řádem na téže zastávce. */
+export function matchTrain(tt: Timetable, row: TrainRow): (Found & { delay: number | null; stop: string | null }) | null {
+  let best: (Found & { delay: number | null; stop: string | null }) | null = null;
+  let bestOff = 3 * 3600;
+  for (const [pi, trip] of tripsByNumber(tt).get(row.number) ?? []) {
+    const p = tt.patterns[pi];
+    const sequences = p.sequencesOf?.get(trip);
+    for (const [seq, code, arr, dep] of row.stops) {
+      let pos = code ? p.stops.findIndex((s) => tt.stops[s].id.endsWith(`:${code}`)) : -1;
+      if (pos < 0) pos = sequences ? sequences.indexOf(seq) : seq - 1;
+      if (pos < 0 || pos >= p.stops.length) continue;
+      const expected = arr || dep;
+      if (!expected) continue;
+      for (let day = 0; day < tt.days.length; day++) {
+        if (!(tt.masks[p.serviceOf[trip]] & (1 << day))) continue;
+        const planned = arr ? arrivalAt(tt, p, trip, pos, day) : departureAt(tt, p, trip, pos, day);
+        const off = Math.abs(expected - planned);
+        if (off >= bestOff) continue;
+        bestOff = off;
+        best = { pattern: pi, trip, day, delay: expected - planned, stop: tt.stops[p.stops[Math.max(0, pos - 1)]].id };
+      }
+      break;
+    }
+  }
+  return best;
+}
+
 export interface LiveIndex {
   /** Podle `tripKey`. */
   trips: Map<string, LiveTrip>;
@@ -162,7 +225,7 @@ export interface LiveIndex {
 }
 
 /** Spojí tabule a polohy vozů; poloha vozu je přesnější, tak má přednost. */
-export function buildLive(tt: Timetable, vehicles: VehicleRow[], boards: BoardRow[]): LiveIndex {
+export function buildLive(tt: Timetable, vehicles: VehicleRow[], boards: BoardRow[], trains: TrainRow[] = [], now = Date.now() / 1000): LiveIndex {
   const trips = new Map<string, LiveTrip>();
   const found = new Map<string, Found>();
   const put = (f: Found, live: LiveTrip): void => {
@@ -176,6 +239,13 @@ export function buildLive(tt: Timetable, vehicles: VehicleRow[], boards: BoardRo
       canceled: live.canceled || !!known?.canceled,
     });
   };
+  // Celorepubliková data vlaků jsou základ; pražské polohy z Golemio je níž přebijí.
+  for (const row of trains) {
+    const f = matchTrain(tt, row);
+    if (!f) continue;
+    const [lat, lng, at] = row.position ?? [];
+    put(f, { delay: f.delay, canceled: false, lat, lng, at: at ?? (lat === undefined ? undefined : now), lastStopId: f.stop ?? undefined });
+  }
   for (const row of boards) {
     const f = matchBoard(tt, row);
     if (f) put(f, { delay: row.delaySec, canceled: row.canceled });
